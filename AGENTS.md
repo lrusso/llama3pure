@@ -27,7 +27,7 @@ The JavaScript engine is one file used both by Node.js and by the browser, and i
 | `tests.js`                      | Test runner (all models, or the timed test of the dev engine)      |
 | `tests.txt`                     | Sample chat history in JSON, used by the C tests                   |
 | `index.html`                    | Landing page of the project site                                   |
-| `README.md`                     | User documentation: arguments, parameters, messages, tested models |
+| `README.md`                     | User documentation: arguments, parameters, messages, models        |
 
 GGUF model files are not part of the repository. `tests.js` lists the file names it looks for in the repository folder and skips the ones that are missing. The JavaScript engine is only tested with the Q8_0 ones.
 
