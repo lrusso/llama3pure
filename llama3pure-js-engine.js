@@ -2317,7 +2317,7 @@ function sampleArgmax(logits, n) {
 }
 
 function sample(logits, temp) {
-  if (temp === 0.0) {
+  if (temp <= 0.0) {
     return sampleArgmax(logits, config.vocabSize)
   }
 
@@ -2456,6 +2456,10 @@ function encodeStringToUTF8(str) {
         i = i + 1
       }
     }
+    if (c >= 0xd800 && c <= 0xdfff) {
+      // Half a pair is not a character
+      c = 0xfffd
+    }
     if (c < 0x80) {
       bytes[bi] = c
       bi = bi + 1
@@ -2556,7 +2560,7 @@ function ensureVocabTables() {
     t.eosToken,
     findSpecialToken(config.isGemma ? "<end_of_turn>" : "<|eot_id|>"),
     findSpecialToken(config.isGemma ? "<eos>" : "<|end_of_text|>"),
-    findSpecialToken("<|eom_id|>"),
+    findSpecialToken(config.isGemma ? "</s>" : "<|eom_id|>"),
   ]
 }
 
@@ -2589,6 +2593,15 @@ function findSpecialToken(tokenStr) {
   }
   cache[tokenStr] = id
   return id
+}
+
+// Special tokens (turns, headers, unused ones): they are not part of the text of a reply
+function isSpecialToken(id) {
+  if (!config.isGemma) {
+    return id >= 128000
+  }
+  // 5 is [multimodal]
+  return (id <= 106 && id !== 5) || id >= 255999
 }
 
 // OpenAI's bytes_to_unicode() and its inverse, built on first use (Llama)
@@ -2684,15 +2697,29 @@ var TOKEN_LETTERS =
   " 1t h3g 1w 19 3 7g 4 f b 1w h u 3 1x 1e 8 3 2u 3 3a 2 2 2 3 2 m u 1f f 1d 1r 5" +
   " 4 0 2 1 c r b m q s 8 1a t 0 h 4 2 9 b 1a o 2 2 7 l m 4 0 4 1d 2 0 4 1 3 4 3 " +
   "0 2 r 3 a 8 2 d 2h 2 d 7 36 u 8or 6it f1 2 9 2 3r y a2 j 3b 15 b 39 3w 11 p 7 " +
-  "p c 3a"
+  "p c 3a" +
+  " 10 6y au 28 1c v e j 2 7 7 11 b t 3 1b 1d 4d j 4z d kl b m a u 1u l b l b p 1" +
+  "z 1j 7 1 1t 0 g 11 17 s 4 s 10 7 2 r s 1h b l b i e h 33 6q e z 9p 15 7 1 27 s" +
+  " b u 17 h 1b k s m d 1g 1m 1 3 0 e 18 x o r z u 0 3 17 4 0 d 1b f 3 m 0 2 0 10" +
+  " 17 k 1 1s 14 8 1a 13 1g 4 0 j 0 d 4 4f 1g j 3 l 28 l 1 2 0 55 1a 16 3 11 1b l" +
+  " 0 1o 16 e 0 20 q 12 6j 39 1r w 1c g 0 2 0 2n 1c h 0 2 0 t 0 b 13 8 0 m 0 c 19" +
+  " k 0 j 20 7c 1a i 0 1e t 35 1c m 0 q 15 f 0 94 i g 0 2 1b 3h 0 28 pl 6f 29c g " +
+  "tr i 5 33u 7ku i 26 i t j 1b h 3 w m4 3l 22 6 0 1v 26 2 0 t f4p 4mf jk 2 o 2 u" +
+  " 2 o 2 u 2 o 2 u 2 o 2 u 2 o 2 7 1f9 16 7a 1p 43 18 b 6 h 0 8y t j 17 dh r l1 " +
+  "6c 1o 1v 8 0 xh 57 3et 1lm7"
 var TOKEN_DIGITS =
   "1c 9 3d 1 6 0 3 2 142 9 3r 9 5j 9 bh 9 3b 9 5 5 31 9 3b 9 3b 9 3 5 33 c 38 9 9" +
   " 6 2w 9 2x 6 8 i 32 9 2p 9 3b 9 1z j 7h 9 1z 9 k0 j oi 2 6o p n 9 8d 9 3l a 4m" +
   " p 53 9 2f 9 3r 9 7 9 t3 0 4 5 7 9 5j 1e 3 4 k7 1n 27 l hj t 12i 0 lm 0 q 8 f " +
   "2 9k 3 3v 9 v 7 2 e x 9 14 e msh 9 59 9 8x 5 4b 9 13 9 5j 9 n 9 2f 9 bb 9 gev " +
-  "9"
+  "9" +
+  " dq 18 d 1k i 1 9i q 11 3 u 0 9 0 3r 4 5n 9 q7 7 q 6 14 8 24 4 n 5 4h 1 3 1r 1" +
+  "t 8 1h 1 v 2 24 4 2x 7 p 7 16 6 97 5 1d 9a 4f 9 17 3 35 6 3r t 3l 9 1p 9 41 9 " +
+  "8 j 70 9 9j 9 3b 9 af 9 2v 9 2v b bp i 2m 9 l3 s 6c 9 1z 9 br 9 2v k to 32 dte" +
+  " 9 2f 9 3r h m7 m jsa 1f 31 o uu 1d 1tt 9 br 9 dz 9 r2 8 3l 9 m0 1m 2 2 2 3g 2" +
+  " e qr c 25g 9"
 var LLAMA_WORDS =
-  /'(?:[sdmt]|re|ve|ll)|(?:[\ud800-\udbff][\udc00-\udfff]|[^\r\na-z0-9])?[a-z]+|[0-9]{1,3}| ?[^\sa-z0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gi
+  /'(?:[sdmt]|re|ve|ll)|(?:[\ud800-\udbff][\udc00-\udfff]|[^\r\na-z0-9])?[a-z]+|(?:[0-9][\udc00-\udfff]?){1,3}| ?[^\sa-z0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gi
 
 // Start and end of every range, one after the other
 function tokenRanges(text) {
@@ -2722,7 +2749,8 @@ function inRanges(ranges, code) {
 }
 
 // The text with an "a" as every letter and a "0" as every digit that is not ASCII, so
-// LLAMA_WORDS only has to know the ones of ASCII
+// LLAMA_WORDS only has to know the ones of ASCII. It has the same length: a letter of two
+// characters is "aa", and a digit is "0" and its second character
 function plainLetters(text) {
   if (!/[^\x00-\x7f]/.test(text)) {
     return text
@@ -2732,30 +2760,47 @@ function plainLetters(text) {
   var plain = ""
   for (var i = 0; i < text.length; i = i + 1) {
     var code = text.charCodeAt(i)
+    var low = text.charCodeAt(i + 1)
+    var second = ""
+    if (code >= 0xd800 && code <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
+      code = 0x10000 + ((code - 0xd800) << 10) + (low - 0xdc00)
+      second = text.charAt(i + 1)
+    }
     if (code < 128) {
       plain = plain + text.charAt(i)
+    } else if (code === 0x17f) {
+      // The long s: it makes a contraction, like the s
+      plain = plain + "s"
     } else if (inRanges(letters, code)) {
-      plain = plain + "a"
+      plain = plain + (second ? "aa" : "a")
     } else if (inRanges(digits, code)) {
-      plain = plain + "0"
-    } else if (code === 0xd835 || (code >= 0xd840 && code <= 0xd888)) {
-      // Mathematical and Chinese letters that take two characters
-      plain = plain + "aa"
-      i = i + 1
+      plain = plain + "0" + second
+    } else if (code === 0x85 || code === 0xfeff) {
+      // \s has the second one and not the first one: it is the opposite
+      plain = plain + (code === 0x85 ? "\t" : "$")
     } else {
-      plain = plain + text.charAt(i)
+      plain = plain + text.charAt(i) + second
     }
+    i = i + second.length
   }
   return plain
 }
 
-// Gemma: runs of newlines, tabs or spaces and these tags are tokens by themselves
+// Gemma: runs of newlines, tabs or spaces, [multimodal] and these tags are tokens by
+// themselves. The space of "> </" stays in the word: it is in the middle of a token
 var GEMMA_WHOLE =
+  "\\[multimodal\\]|" +
   "\\n{1,31}|\\t{1,31}| {2,31}|<\\/?(?:table|caption|thead|tbody|tfoot|tr|th|td|" +
   "h[1-6]|blockquote|strong|em|b|i|u|s|sub|sup|code|a|html|body|img|span|bbox|ul|" +
   "li|div|iframe|footer)>"
 var GEMMA_WORDS = new RegExp(
-  "(" + GEMMA_WHOLE + ")| ?(?:(?!" + GEMMA_WHOLE + ")[^ ])+| ",
+  "(" +
+    GEMMA_WHOLE +
+    ")| ?(?:(?!" +
+    GEMMA_WHOLE +
+    ")(?:> (?=<\\/)(?!" +
+    GEMMA_WHOLE +
+    ")|[^ ]))+| ",
   "g"
 )
 
@@ -2864,6 +2909,15 @@ function bpeEncode(text, tokens) {
 // ----------------------------------------------------------------------------
 // Chat templates
 
+// The templates remove the spaces and line breaks around a message (trim() does not
+// remove the same characters)
+function trimText(text) {
+  return text.replace(
+    /^[\t-\r\x1c- \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+|[\t-\r\x1c- \x85\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000]+$/g,
+    ""
+  )
+}
+
 function encodeLlama3Chat(chatHistory, sysPrompt) {
   var tokens = []
 
@@ -2873,7 +2927,8 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
   var eotToken = findSpecialToken("<|eot_id|>")
 
   // System prompt if provided (only the Llama template trims it)
-  sysPrompt = sysPrompt ? sysPrompt.trim() : ""
+  var hasSystem = sysPrompt !== null || hasDate
+  sysPrompt = trimText(sysPrompt || "")
   if (hasDate) {
     var date = new Date()
     var month = date.getMonth() * 3
@@ -2887,7 +2942,7 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
       "\n\n" +
       sysPrompt
   }
-  if (sysPrompt.length > 0) {
+  if (hasSystem) {
     tokens.push(startHeader)
     bpeEncode("system", tokens)
     tokens.push(endHeader)
@@ -2925,10 +2980,10 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
 // models remove the spaces and line breaks around it
 function getMessageContent(message) {
   if (message.type === "model") {
-    return message.response.join("").trim()
+    return trimText(message.response.join(""))
   }
 
-  return message.text.trim()
+  return trimText(message.text)
 }
 
 function encodeGemma3Chat(chatHistory, sysPrompt) {
@@ -2947,7 +3002,7 @@ function encodeGemma3Chat(chatHistory, sysPrompt) {
 
     var roleText = role + "\n"
     // Merge system prompt into first user message
-    if (!systemUsed && role === "user" && sysPrompt && sysPrompt.length > 0) {
+    if (!systemUsed && role === "user" && sysPrompt !== null) {
       roleText = role + "\n" + sysPrompt + "\n\n"
       systemUsed = true
     }
@@ -4089,7 +4144,7 @@ function gpuCreatePrograms1() {
       "s+=vec4(dot(q,get_uK(c.x+j,c.y)),dot(q,get_uK(c.x+j,c.y+1.))," +
       "dot(q,get_uK(c.x+j,c.y+2.)),dot(q,get_uK(c.x+j,c.y+3.)));}}" +
       "vec4 p=t+vec4(0.,1.,2.,3.);" +
-      "gl_FragColor=mix(vec4(-1e30),s,step(lim.x,p)*step(p,vec4(lim.y)));}",
+      "vec4 on=step(lim.x,p)*step(p,vec4(lim.y));gl_FragColor=s*on-1e30*(1.-on);}",
     ["uQ", "uK"]
   )
   p.values = gpuProgram1(
@@ -4878,12 +4933,13 @@ function generate(chatHistory) {
   ensureVocabTables()
 
   // The system prompt is read from the "system" message of the chat history.
-  // Without one, the system prompt given when loading the model is used
-  var sysPrompt = systemPrompt
+  // Without one, the system prompt given when loading the model is used (an empty one
+  // is no system prompt)
+  var sysPrompt = systemPrompt || null
   var messages = []
   for (var m = 0; m < chatHistory.length; m = m + 1) {
     if (chatHistory[m].type === "system") {
-      sysPrompt = chatHistory[m].text
+      sysPrompt = chatHistory[m].text || ""
     } else {
       messages.push(chatHistory[m])
     }
@@ -4971,7 +5027,8 @@ function generate(chatHistory) {
   }
   var token = promptTokens[pos]
 
-  for (; pos < effectiveMaxTokens; pos = pos + 1) {
+  // The limit counts the prompt and the reply
+  for (; pos < effectiveMaxTokens - 1; pos = pos + 1) {
     if (gpu === null) {
       transformer(token, pos, true)
     } else if (pos >= numPromptTokens) {
@@ -4986,6 +5043,9 @@ function generate(chatHistory) {
 
     // Track generated tokens for repeat detection
     generatedTokens.push(token)
+    if (isSpecialToken(token)) {
+      continue
+    }
 
     var decoded = streamDecoder.decode(tokenToBytes(token), true)
 

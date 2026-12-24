@@ -47,7 +47,7 @@ llama3pure.exe -model Llama3.gguf -chathistory chat.txt
 | -model         |   Yes    | Path to a GGUF model file.                                                                              |               -                |
 | -prompt        |    No    | Input prompt text (single-turn, alternative to -chathistory).                                           |               -                |
 | -chathistory   |    No    | Path to a .txt file containing a JSON chat history (multi-turn, alternative to -prompt).                |               -                |
-| -system_prompt |    No    | System prompt prepended to every conversation.                                                          | `You are a helpful assistant.` |
+| -system_prompt |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | -max_tokens    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | -context_size  |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
 | -temperature   |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
@@ -107,7 +107,7 @@ llama3pure({
 | type         |   string    |   Yes    | Must be `load`                                                                                          |               -                |
 | model        | ArrayBuffer |   Yes    | The GGUF model file contents (Q8_0).                                                                    |               -                |
 | cbRender     |  function   |    No    | Callback invoked with each generated token as a string.                                                 |               -                |
-| systemPrompt |   string    |    No    | System prompt prepended to every conversation.                                                          | `You are a helpful assistant.` |
+| systemPrompt |   string    |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | maxTokens    |   number    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | contextSize  |   number    |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
 | temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
@@ -168,7 +168,7 @@ worker.postMessage({
 | :----------- | :----: | :------: | :------------------------------------------------------------------------------------------------------ | :----------------------------: |
 | type         | string |   Yes    | Must be `load`                                                                                          |               -                |
 | file         |  File  |   Yes    | The GGUF model file. `model`, an ArrayBuffer with its contents, can be sent instead.                    |               -                |
-| systemPrompt | string |    No    | System prompt prepended to every conversation.                                                          | `You are a helpful assistant.` |
+| systemPrompt | string |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | maxTokens    | number |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | contextSize  | number |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
 | temperature  | number |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |

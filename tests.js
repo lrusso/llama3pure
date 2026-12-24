@@ -72,7 +72,7 @@ function testModelUsingC(model) {
       //   '" -prompt "Tell me in one line what Microsoft is." -max_tokens -1 -context_size 2048',
       './llama3pure -model "' +
         model +
-        '" -chathistory tests.txt -max_tokens -1 -context_size 2048',
+        '" -chathistory tests.txt -max_tokens -1 -context_size 2048 -temperature 0',
       {
         stdio: "inherit",
       }
@@ -91,6 +91,7 @@ function testModelUsingNode(model) {
     model: readFileAsArrayBuffer(modelPath),
     maxTokens: -1,
     contextSize: 2048,
+    temperature: 0,
     cbRender: function (token) {
       process.stdout.write(token)
     },

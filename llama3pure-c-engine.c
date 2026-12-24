@@ -1861,7 +1861,7 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
     // The matrices have to be Q8_0 and the vectors F32
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         GGUFTensor* tensor = &gguf->tensors[i];
-        if (tensor->type != (tensor->n_dims > 1 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32)) {
+        if (tensor->type != (tensor->ne[1] > 1 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32)) {
             fprintf(stderr, "Only Q8_0 models can be used: %s has another format\n", tensor->name);
             return 0;
         }
@@ -2915,8 +2915,54 @@ static const uint16_t token_digits[][2] = {
     {0xa620, 0xa629}, {0xa6e6, 0xa6ef}, {0xa830, 0xa835}, {0xa8d0, 0xa8d9}, {0xa900, 0xa909},
     {0xa9d0, 0xa9d9}, {0xa9f0, 0xa9f9}, {0xaa50, 0xaa59}, {0xabf0, 0xabf9}, {0xff10, 0xff19}
 };
+// The same from U+10000 to U+1FFFF, without the 0x10000
+static const uint16_t token_letters_high[][2] = {
+    {0x0000, 0x00fa}, {0x0280, 0x02d0}, {0x0300, 0x031f}, {0x032d, 0x0340}, {0x0342, 0x0349},
+    {0x0350, 0x0375}, {0x0380, 0x039d}, {0x03a0, 0x03cf}, {0x0400, 0x049d}, {0x04b0, 0x0563},
+    {0x0570, 0x0855}, {0x0860, 0x0876}, {0x0880, 0x089e}, {0x08e0, 0x08f5}, {0x0900, 0x0915},
+    {0x0920, 0x0939}, {0x0980, 0x09b7}, {0x09be, 0x09bf}, {0x0a00, 0x0a00}, {0x0a10, 0x0a35},
+    {0x0a60, 0x0a7c}, {0x0a80, 0x0a9c}, {0x0ac0, 0x0ac7}, {0x0ac9, 0x0ae4}, {0x0b00, 0x0b35},
+    {0x0b40, 0x0b55}, {0x0b60, 0x0b72}, {0x0b80, 0x0b91}, {0x0c00, 0x0cf2}, {0x0d00, 0x0d23},
+    {0x0e80, 0x0ea9}, {0x0eb0, 0x0eb1}, {0x0f00, 0x0f1c}, {0x0f27, 0x0f45}, {0x0f70, 0x0f81},
+    {0x0fb0, 0x0fc4}, {0x0fe0, 0x0ff6}, {0x1003, 0x1037}, {0x1071, 0x1072}, {0x1075, 0x1075},
+    {0x1083, 0x10af}, {0x10d0, 0x10e8}, {0x1103, 0x1126}, {0x1144, 0x1144}, {0x1147, 0x1172},
+    {0x1176, 0x1176}, {0x1183, 0x11b2}, {0x11c1, 0x11c4}, {0x11da, 0x11da}, {0x11dc, 0x11dc},
+    {0x1200, 0x122b}, {0x123f, 0x1240}, {0x1280, 0x12a8}, {0x12b0, 0x12de}, {0x1305, 0x1339},
+    {0x133d, 0x133d}, {0x1350, 0x1350}, {0x135d, 0x1361}, {0x1400, 0x1434}, {0x1447, 0x144a},
+    {0x145f, 0x14af}, {0x14c4, 0x14c5}, {0x14c7, 0x14c7}, {0x1580, 0x15ae}, {0x15d8, 0x15db},
+    {0x1600, 0x162f}, {0x1644, 0x1644}, {0x1680, 0x16aa}, {0x16b8, 0x16b8}, {0x1700, 0x171a},
+    {0x1740, 0x182b}, {0x18a0, 0x18df}, {0x18ff, 0x192f}, {0x193f, 0x193f}, {0x1941, 0x1941},
+    {0x19a0, 0x19d0}, {0x19e1, 0x19e1}, {0x19e3, 0x19e3}, {0x1a00, 0x1a00}, {0x1a0b, 0x1a32},
+    {0x1a3a, 0x1a3a}, {0x1a50, 0x1a50}, {0x1a5c, 0x1a89}, {0x1a9d, 0x1a9d}, {0x1ab0, 0x1af8},
+    {0x1c00, 0x1c2e}, {0x1c40, 0x1c40}, {0x1c72, 0x1c8f}, {0x1d00, 0x1d30}, {0x1d46, 0x1d46},
+    {0x1d60, 0x1d89}, {0x1d98, 0x1d98}, {0x1ee0, 0x1ef2}, {0x1f02, 0x1f02}, {0x1f04, 0x1f33},
+    {0x1fb0, 0x1fb0}, {0x2000, 0x2399}, {0x2480, 0x2ff0}, {0x3000, 0x342f}, {0x3441, 0x3446},
+    {0x4400, 0x6a5e}, {0x6a70, 0x6abe}, {0x6ad0, 0x6aed}, {0x6b00, 0x6b2f}, {0x6b40, 0x6b43},
+    {0x6b63, 0x6e7f}, {0x6f00, 0x6f4a}, {0x6f50, 0x6f50}, {0x6f93, 0x6fe1}, {0x6fe3, 0x6fe3},
+    {0x7000, 0xbc99}, {0xd400, 0xd6c0}, {0xd6c2, 0xd6da}, {0xd6dc, 0xd6fa}, {0xd6fc, 0xd714},
+    {0xd716, 0xd734}, {0xd736, 0xd74e}, {0xd750, 0xd76e}, {0xd770, 0xd788}, {0xd78a, 0xd7a8},
+    {0xd7aa, 0xd7c2}, {0xd7c4, 0xd7cb}, {0xdf00, 0xdf2a}, {0xe030, 0xe06d}, {0xe100, 0xe12c},
+    {0xe137, 0xe13d}, {0xe14e, 0xe14e}, {0xe290, 0xe2ad}, {0xe2c0, 0xe2eb}, {0xe4d0, 0xe4eb},
+    {0xe7e0, 0xe8c4}, {0xe900, 0xe943}, {0xe94b, 0xe94b}, {0xee00, 0xeebb}
+};
+static const uint16_t token_digits_high[][2] = {
+    {0x0107, 0x0133}, {0x0140, 0x0178}, {0x018a, 0x018b}, {0x02e1, 0x02fb}, {0x0320, 0x0323},
+    {0x0341, 0x0341}, {0x034a, 0x034a}, {0x03d1, 0x03d5}, {0x04a0, 0x04a9}, {0x0858, 0x085f},
+    {0x0879, 0x087f}, {0x08a7, 0x08af}, {0x08fb, 0x08ff}, {0x0916, 0x091b}, {0x09bc, 0x09bd},
+    {0x09c0, 0x09ff}, {0x0a40, 0x0a48}, {0x0a7d, 0x0a7e}, {0x0a9d, 0x0a9f}, {0x0aeb, 0x0aef},
+    {0x0b58, 0x0b5f}, {0x0b78, 0x0b7f}, {0x0ba9, 0x0baf}, {0x0cfa, 0x0cff}, {0x0d30, 0x0e7e},
+    {0x0f1d, 0x0f26}, {0x0f51, 0x0f54}, {0x0fc5, 0x0fcb}, {0x1052, 0x106f}, {0x10f0, 0x10f9},
+    {0x1136, 0x113f}, {0x11d0, 0x11d9}, {0x11e1, 0x11f4}, {0x12f0, 0x12f9}, {0x1450, 0x1459},
+    {0x14d0, 0x14d9}, {0x1650, 0x1659}, {0x16c0, 0x16c9}, {0x1730, 0x173b}, {0x18e0, 0x18f2},
+    {0x1950, 0x1959}, {0x1c50, 0x1c6c}, {0x1d50, 0x1d59}, {0x1da0, 0x1da9}, {0x1f50, 0x1f59},
+    {0x1fc0, 0x1fd4}, {0x2400, 0x246e}, {0x6a60, 0x6a69}, {0x6ac0, 0x6ac9}, {0x6b50, 0x6b61},
+    {0x6e80, 0x6e96}, {0xd2c0, 0xd2f3}, {0xd360, 0xd378}, {0xd7ce, 0xd7ff}, {0xe140, 0xe149},
+    {0xe2f0, 0xe2f9}, {0xe4f0, 0xe4f9}, {0xe8c7, 0xe8cf}, {0xe950, 0xe959}, {0xec71, 0xecab},
+    {0xecad, 0xecaf}, {0xecb1, 0xed2d}, {0xed2f, 0xed3d}, {0xf100, 0xf10c}, {0xfbf0, 0xfbf9}
+};
 
 // Whether c is in one of the n ranges (in order)
+#define IN_RANGES(ranges, c) in_ranges(ranges, sizeof(ranges) / sizeof(ranges[0]), c)
 static int in_ranges(const uint16_t ranges[][2], int n, uint32_t c) {
     int from = 0;
     while (from < n) {
@@ -2930,24 +2976,35 @@ static int in_ranges(const uint16_t ranges[][2], int n, uint32_t c) {
 
 enum { CHAR_END, CHAR_OTHER, CHAR_LETTER, CHAR_DIGIT, CHAR_SPACE };
 
-// Kind of the UTF-8 character at s, and its length in bytes
-static int char_kind(const unsigned char* s, int* len) {
+// Character at s (UTF-8), and its length in bytes. A byte that is not part of a valid
+// character is read as U+FFFD
+static uint32_t read_utf8(const unsigned char* s, int* len) {
     uint32_t c = s[0];
     int n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
-    if (n > 1) c &= 0x7f >> n;
+    *len = 1;
+    if (n == 1) return c < 0x80 ? c : 0xfffd;
+    c &= 0x7f >> n;
     for (int k = 1; k < n; k++) {
-        if ((s[k] & 0xc0) != 0x80) { n = k; break; }
+        if ((s[k] & 0xc0) != 0x80) return 0xfffd;
         c = (c << 6) | (s[k] & 0x3f);
     }
+    if (c < (n == 2 ? 0x80u : n == 3 ? 0x800u : 0x10000u) || c > 0x10ffff) return 0xfffd;
     *len = n;
+    return c;
+}
+
+// Kind of the character at s, and its length in bytes
+static int char_kind(const unsigned char* s, int* len) {
+    uint32_t c = read_utf8(s, len);
     if (c == 0) return CHAR_END;
-    if (in_ranges(token_digits, sizeof(token_digits) / sizeof(token_digits[0]), c)) return CHAR_DIGIT;
-    if (c == ' ' || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
-        c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff) return CHAR_SPACE;
-    // The last ones are mathematical and Chinese letters
-    if (in_ranges(token_letters, sizeof(token_letters) / sizeof(token_letters[0]), c) ||
-        (c >= 0x1d400 && c <= 0x1d7ff) || (c >= 0x20000 && c <= 0x323ff)) return CHAR_LETTER;
-    return CHAR_OTHER;
+    if (c == ' ' || (c >= 9 && c <= 13) || c == 0x85 || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000) return CHAR_SPACE;
+    if (c >= 0x20000) return c <= 0x323af ? CHAR_LETTER : CHAR_OTHER;
+    if (c >= 0x10000) {
+        return IN_RANGES(token_digits_high, c - 0x10000) ? CHAR_DIGIT
+            : IN_RANGES(token_letters_high, c - 0x10000) ? CHAR_LETTER : CHAR_OTHER;
+    }
+    return IN_RANGES(token_digits, c) ? CHAR_DIGIT : IN_RANGES(token_letters, c) ? CHAR_LETTER : CHAR_OTHER;
 }
 
 // Bytes of the run of characters of one kind at s (up to max characters)
@@ -2958,19 +3015,22 @@ static size_t char_run(const unsigned char* s, int kind, int max) {
     return n;
 }
 
-// Remove the spaces and line breaks around a message, as the chat templates do
+// Remove the spaces and line breaks around a message, as the chat templates do (they
+// also remove the characters 0x1c to 0x1f)
 static void trim_text(char* s) {
-    size_t n = strlen(s);
-    size_t start = char_run((const unsigned char*)s, CHAR_SPACE, INT_MAX);
+    size_t start = 0;
+    size_t end = 0;
     int len;
-    while (n > start) {
-        size_t k = n - 1;
-        while (k > start && ((unsigned char)s[k] & 0xc0) == 0x80) k--;
-        if (char_kind((const unsigned char*)s + k, &len) != CHAR_SPACE) break;
-        n = k;
+    for (size_t n = 0; s[n]; n += len) {
+        if (char_kind((const unsigned char*)s + n, &len) == CHAR_SPACE || (s[n] >= 0x1c && s[n] <= 0x1f)) {
+            if (end == 0) start = n + len;
+        } else {
+            end = n + len;
+        }
     }
-    if (s[n]) s[n] = '\0';
-    if (start) memmove(s, s + start, n - start + 1);
+    if (end < start) end = start;
+    if (s[end]) s[end] = '\0';
+    if (start) memmove(s, s + start, end - start + 1);
 }
 
 // Bytes of the first word of s with the rule of Llama 3: contractions, letters
@@ -2981,6 +3041,7 @@ static size_t llama_word(const unsigned char* s) {
     if (s[0] == '\'' && s[1]) {
         int a = s[1] | 32, b = s[2] | 32;
         if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+        if (s[1] == 0xc5 && s[2] == 0xbf) return 3;  // the long s
         if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
     }
     if (kind == CHAR_DIGIT) return char_run(s, CHAR_DIGIT, 3);
@@ -3006,7 +3067,7 @@ static size_t llama_word(const unsigned char* s) {
 }
 
 // Bytes of the Gemma token at s that is never split, or 0: a run of newlines,
-// tabs or spaces, or one of these tags
+// tabs or spaces, [multimodal] or one of these tags
 static size_t gemma_whole(const unsigned char* s) {
     static const char* tags[] = {
         "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "h1", "h2", "h3", "h4", "h5", "h6",
@@ -3018,6 +3079,7 @@ static size_t gemma_whole(const unsigned char* s) {
         while (n < 31 && s[n] == s[0]) n++;
         return n;
     }
+    if (strncmp((const char*)s, "[multimodal]", 12) == 0) return 12;
     if (s[0] == '<') {
         size_t start = s[1] == '/' ? 2 : 1;
         for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
@@ -3155,9 +3217,7 @@ static void push_token(int *tokens, int *n_tokens, int id) {
 // their merges) until no pair is a token. starts, pairs: scratch of len + 1 each
 static void encode_word(const unsigned char* bytes, int len, int* starts, int* pairs, int* tokens, int* n_tokens) {
     int n = 0;
-    for (int i = 0; i < len; i++) {
-        if ((bytes[i] & 0xc0) != 0x80 || i == 0) starts[n++] = i;
-    }
+    for (int i = 0; i < len; i += bytes[i] >= 0xf0 ? 4 : bytes[i] >= 0xe0 ? 3 : bytes[i] >= 0xc0 ? 2 : 1) starts[n++] = i;
     starts[n] = len;
     // Token of symbols i and i + 1
     for (int i = 0; i + 1 < n; i++) pairs[i] = vocab_find(bytes + starts[i], starts[i + 2] - starts[i]);
@@ -3195,8 +3255,15 @@ void bpe_append(const char *text, int *tokens, int *n_tokens) {
     build_vocab_hash();
     init_tiktoken_encode_map();
 
-    // A byte of the text is up to 3 bytes in the vocabulary
-    size_t max_len = strlen(text) * 3 + 1;
+    // A byte of the text is up to 3 bytes in the vocabulary, and 6 if it is not valid
+    size_t max_len = 1;
+    int char_len;
+    int is_valid = 1;
+    for (const char* c = text; *c; c += char_len) {
+        int is_unknown = read_utf8((const unsigned char*)c, &char_len) == 0xfffd;
+        max_len += is_unknown ? 9 : char_len * 3;
+        if (is_unknown && char_len == 1) is_valid = 0;
+    }
     int* starts = malloc(max_len * (2 * sizeof(int) + 1));
     if (!starts) return;
     int* pairs = starts + max_len;
@@ -3211,15 +3278,24 @@ void bpe_append(const char *text, int *tokens, int *n_tokens) {
             memcpy(bytes, s, n);
             len = (int)n;
         } else if (use_sentencepiece) {
-            // A space and the characters up to the next one; ▁ is the space
-            if (s[0] == ' ') {
-                len = write_utf8((char*)bytes, 0x2581);
-                n = 1;
-            }
-            while (s[n] && s[n] != ' ' && !gemma_whole(s + n)) bytes[len++] = s[n++];
+            // A space and the characters up to the next one; ▁ is the space. The one
+            // of "> </" stays in the word: it is in the middle of a token. A text that is
+            // not valid is one word: a cut character takes the bytes that follow it
+            do {
+                if (s[n] == ' ') len += write_utf8((char*)bytes + len, 0x2581);
+                else bytes[len++] = s[n];
+                n++;
+            } while (s[n] && !gemma_whole(s + n) && (s[n] != ' ' || !is_valid || (s[n - 1] == '>' && s[n + 1] == '<' &&
+                     s[n + 2] == '/' && !gemma_whole(s + n + 1))));
         } else {
             n = llama_word(s);
-            for (size_t k = 0; k < n; k++) len += write_utf8((char*)bytes + len, tiktoken_byte_to_unicode[s[k]]);
+            for (size_t k = 0; k < n; k += char_len) {
+                char utf8[4];
+                int utf8_len = write_utf8(utf8, read_utf8(s + k, &char_len));
+                for (int b = 0; b < utf8_len; b++) {
+                    len += write_utf8((char*)bytes + len, tiktoken_byte_to_unicode[(unsigned char)utf8[b]]);
+                }
+            }
         }
         int id = whole || !use_sentencepiece ? vocab_find(bytes, len) : -1;
         if (id != -1) push_token(tokens, n_tokens, id);
@@ -3347,7 +3423,7 @@ typedef struct {
 } ChatMessage;
 
 // Parse a JSON-escaped string value starting after the opening quote.
-// Handles escape sequences: \", \\, \n, \t, \r, \/, \b, \f
+// Handles escape sequences: \", \\, \n, \t, \r, \/, \b, \f, \uXXXX
 // Returns pointer to character after the closing quote, or NULL on error.
 static const char* parse_json_string(const char* p, char** out) {
     int cap = (int)strlen(p) + 1;
@@ -3366,6 +3442,22 @@ static const char* parse_json_string(const char* p, char** out) {
                 case '/':  buf[len++] = '/'; break;
                 case 'b':  buf[len++] = '\b'; break;
                 case 'f':  buf[len++] = '\f'; break;
+                case 'u': {
+                    static const char* hex = "0123456789abcdefABCDEF";
+                    unsigned int c, low;
+                    if (strspn(p + 1, hex) < 4) { free(buf); return NULL; }
+                    sscanf(p + 1, "%4x", &c);
+                    p += 4;
+                    // Characters above U+FFFF are two \u in a row
+                    if (c >= 0xd800 && c <= 0xdbff && p[1] == '\\' && p[2] == 'u' &&
+                        strspn(p + 3, hex) >= 4 && sscanf(p + 3, "%4x", &low) == 1 && low >= 0xdc00 && low <= 0xdfff) {
+                        c = 0x10000 + ((c - 0xd800) << 10) + (low - 0xdc00);
+                        p += 6;
+                    }
+                    if (c == 0 || (c >= 0xd800 && c <= 0xdfff)) c = 0xfffd;
+                    len += write_utf8(buf + len, c);
+                    break;
+                }
                 default:   buf[len++] = *p; break;
             }
         } else {
@@ -3379,6 +3471,28 @@ static const char* parse_json_string(const char* p, char** out) {
     return p + 1;
 }
 
+// Skip a JSON value of any type.
+// Returns pointer to the character after it, or NULL on error.
+static const char* skip_json_value(const char* p) {
+    int depth = 0;
+    for (; *p; p++) {
+        if (*p == '"') {
+            for (p++; *p && *p != '"'; p++) {
+                if (*p == '\\' && p[1]) p++;
+            }
+            if (!*p) return NULL;
+        } else if (*p == '{' || *p == '[') {
+            depth++;
+        } else if (*p == '}' || *p == ']') {
+            if (depth == 0) return p;
+            if (--depth == 0) return p + 1;
+        } else if (*p == ',' && depth == 0) {
+            return p;
+        }
+    }
+    return NULL;
+}
+
 // Parse a JSON array of strings starting after the opening bracket and join
 // them into a single string.
 // Returns pointer to character after the closing bracket, or NULL on error.
@@ -3390,7 +3504,11 @@ static const char* parse_json_string_array(const char* p, char** out) {
     for (;;) {
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') p++;
         if (*p == ']') break;
-        if (*p != '"') { free(joined); return NULL; }
+        if (*p != '"') {
+            p = *p == '}' ? NULL : skip_json_value(p);
+            if (!p) { free(joined); return NULL; }
+            continue;
+        }
 
         char* item = NULL;
         p = parse_json_string(p + 1, &item);
@@ -3450,21 +3568,23 @@ int parse_chat_history(const char* json, ChatMessage** messages, int* count) {
             p++;
 
             while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
-            if (*p != '"' && *p != '[') { free(key); if (role) free(role); if (content) free(content); free_chat_history(msgs, n); return 0; }
 
-            // The value is a string, or an array of strings in the "response" of a model message
+            // The value is a string, or an array of strings in the "response" of a model
+            // message. The other keys and types are not used
             char* value = NULL;
-            p = (*p == '[') ? parse_json_string_array(p + 1, &value) : parse_json_string(p + 1, &value);
+            int is_type = strcmp(key, "type") == 0;
+            int is_text = strcmp(key, "text") == 0 || strcmp(key, "response") == 0;
+            if (*p == '"' && (is_type || is_text)) p = parse_json_string(p + 1, &value);
+            else if (*p == '[' && is_text) p = parse_json_string_array(p + 1, &value);
+            else p = skip_json_value(p);
             if (!p) { free(key); if (role) free(role); if (content) free(content); free_chat_history(msgs, n); return 0; }
 
-            if (strcmp(key, "type") == 0) {
-                if (role) free(role);
+            if (value && is_type) {
+                free(role);
                 role = value;
-            } else if (strcmp(key, "text") == 0 || strcmp(key, "response") == 0) {
-                if (content) free(content);
+            } else if (value) {
+                free(content);
                 content = value;
-            } else {
-                free(value);
             }
             free(key);
         }
@@ -3506,8 +3626,8 @@ static char* llama3_system_text(const char* sys_prompt) {
         time_t now = time(NULL);
         strftime(date, sizeof(date), "Cutting Knowledge Date: December 2023\nToday Date: %d %b %Y\n\n", localtime(&now));
     }
+    if (!date[0] && !sys_prompt) return NULL;
     if (!sys_prompt) sys_prompt = "";
-    if (!date[0] && !sys_prompt[0]) return NULL;
     char* text = malloc(strlen(date) + strlen(sys_prompt) + 3);
     sprintf(text, "\n\n%s%s", date, sys_prompt);
     return text;
@@ -3587,7 +3707,7 @@ void encode_gemma3_chat_history(ChatMessage* messages, int msg_count, const char
         push_token(tokens, n_tokens, start_turn);
 
         char* role_text;
-        if (!system_used && strcmp(role, "user") == 0 && sys_prompt && strlen(sys_prompt) > 0) {
+        if (!system_used && strcmp(role, "user") == 0 && sys_prompt) {
             role_text = malloc(strlen(role) + strlen(sys_prompt) + strlen(content) + 8);
             sprintf(role_text, "%s\n%s\n\n%s", role, sys_prompt, content);
             system_used = 1;
@@ -3629,7 +3749,7 @@ void encode_gemma3_chat(const char* prompt, const char* system_prompt, int* toke
     // Optional system prompt (Gemma puts it in first user turn or as separate turn)
     // Gemma3 prefers system instructions in the user message
     char* full_prompt;
-    if (system_prompt && strlen(system_prompt) > 0) {
+    if (system_prompt) {
         // Prepend system prompt to user message
         full_prompt = malloc(strlen(system_prompt) + strlen(prompt) + 16);
         sprintf(full_prompt, "%s\n\n%s", system_prompt, prompt);
@@ -3764,6 +3884,12 @@ static int is_end_token(int id) {
         || id == tokenizer.end_tokens[0] || id == tokenizer.end_tokens[1];
 }
 
+// Special tokens (turns, headers, unused ones): they are not part of the text of a reply
+static int is_special_token(int id) {
+    if (!config.is_gemma3) return id >= LLAMA3_BOS_TOKEN;
+    return (id <= 106 && id != 5) || id >= 255999;  // 5 is [multimodal]
+}
+
 // Track generated tokens for repeat detection
 static int *generated_tokens = NULL;
 static int generated_tokens_len = 0;
@@ -3822,7 +3948,7 @@ void generate_token(void) {
     if (pos < num_prompt_tokens - 1) {
         next = prompt_tokens[pos + 1];
     } else {
-        if (temperature == 0.0f) {
+        if (temperature <= 0.0f) {
             next = argmax(state.logits, config.vocab_size);
         } else {
             int k = top_k;
@@ -3920,7 +4046,7 @@ void generate_token(void) {
 
     // Only print generated tokens (not prompt tokens) during generation
     // Skip special tokens like <|eot_id|>
-    if (pos >= num_prompt_tokens - 1 && !is_end_token(next)) {
+    if (pos >= num_prompt_tokens - 1 && !is_end_token(next) && !is_special_token(next)) {
         // Decode tiktoken representation to normal text
         char* decoded = decode_tiktoken(generated_token(next));
         if (decoded) {
@@ -4292,7 +4418,7 @@ int main(int argc, char *argv[]) {
         if (end_turn < 0) end_turn = GEMMA3_END_TURN;
         tokenizer.eot_token = end_turn;
         tokenizer.end_tokens[0] = find_special_token("<eos>");
-        tokenizer.end_tokens[1] = -1;
+        tokenizer.end_tokens[1] = find_special_token("</s>");
     } else {
         int eot = find_special_token("<|eot_id|>");
         if (eot < 0) eot = LLAMA3_EOT;
@@ -4304,8 +4430,9 @@ int main(int argc, char *argv[]) {
     prompt_tokens = (int*)malloc(config.seq_len * sizeof(int));
     tokenizer.prompt_capacity = config.seq_len;
 
-    // The Llama template also trims the system prompt
-    if (!config.is_gemma3) trim_text(system_prompt);
+    // An empty argument is no system prompt. The Llama template also trims it
+    if (!system_prompt[0]) system_prompt = NULL;
+    else if (!config.is_gemma3) trim_text(system_prompt);
 
     if (chat_history_file != NULL) {
         // Read chat history from file
@@ -4412,7 +4539,8 @@ int main(int argc, char *argv[]) {
         token = prompt_tokens[pos];
     }
 
-    while (pos < max_tokens) {
+    // The limit counts the prompt and the reply
+    while (pos < max_tokens - 1) {
         generate_token();
         if (start == 0) {
             start = time_in_ms();
