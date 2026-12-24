@@ -8,7 +8,7 @@ const __dirname = path.dirname(__filename)
 
 const modelPath = path.resolve(__dirname, "gemma-3-270m-it-Q8_0.gguf")
 
-const readFileAsArrayBuffer = (filePath) => {
+function readFileAsArrayBuffer(filePath) {
   const fd = fs.openSync(filePath, "r")
   const fileSize = fs.fstatSync(fd).size
   const arrayBuffer = new ArrayBuffer(fileSize)
@@ -24,11 +24,11 @@ const readFileAsArrayBuffer = (filePath) => {
   return arrayBuffer
 }
 
-const main = () => {
+function main() {
   llama3pure({
     type: "load",
     model: readFileAsArrayBuffer(modelPath),
-    cbRender: (token) => {
+    cbRender: function (token) {
       process.stdout.write(token)
     },
     systemPrompt: "You are a helpful assistant.",

@@ -1894,7 +1894,7 @@
 
           // without the final size it can't be downloaded in pieces
           if (head.status !== 200 || !(total > 0)) {
-            downloadFileXHR(url, showProgress, showError)
+            downloadFileXHR(url)
             return
           }
 
@@ -1907,7 +1907,7 @@
         })
 
         head.addEventListener("error", function () {
-          downloadFileXHR(url, showProgress, showError)
+          downloadFileXHR(url)
         })
 
         head.send()
@@ -1964,7 +1964,7 @@
         xhr.send()
       }
 
-      function downloadFileXHR(url, showProgress, showError) {
+      function downloadFileXHR(url) {
         var xhr = new XMLHttpRequest()
         xhr.open("GET", url, true)
         xhr.responseType = "arraybuffer"

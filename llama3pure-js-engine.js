@@ -1096,7 +1096,7 @@ function readFilePiece() {
   var s = source
   var buffer = null
   try {
-    buffer = new FileReaderSync().readAsArrayBuffer(
+    buffer = new self.FileReaderSync().readAsArrayBuffer(
       s.file.slice(s.wantAt, s.wantAt + s.wantLength)
     )
   } catch (err) {
@@ -2977,10 +2977,10 @@ var GPU_PIECE_BITS = 25
 // Layers of a batch sent to the GPU at once
 var GPU_BATCH_LAYERS = 4
 
-function gpuShader(type, source) {
+function gpuShader(type, code) {
   var gl = gpu.gl
   var shader = gl.createShader(type)
-  gl.shaderSource(shader, source)
+  gl.shaderSource(shader, code)
   gl.compileShader(shader)
   return shader
 }

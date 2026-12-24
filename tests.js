@@ -17,7 +17,7 @@ const PERF_ROUNDS = 5
 // always compiled under the name of the engine, because the heap in use depends on the
 // length of the file name: with its own name, an identical dev engine has more heap
 let llama3pure = null
-const loadEngine = (engineFile) => {
+function loadEngine(engineFile) {
   const enginePath = path.resolve(__dirname, ENGINE)
   const engineModule = new Module(enginePath)
   engineModule.filename = enginePath
@@ -48,7 +48,7 @@ const models = [
   "Meta-Llama-3-8B-Instruct-Q8_0.gguf",
 ]
 
-const readFileAsArrayBuffer = (filePath) => {
+function readFileAsArrayBuffer(filePath) {
   const fd = fs.openSync(filePath, "r")
   const fileSize = fs.fstatSync(fd).size
   const arrayBuffer = new ArrayBuffer(fileSize)
@@ -64,21 +64,26 @@ const readFileAsArrayBuffer = (filePath) => {
   return arrayBuffer
 }
 
-const testModelUsingC = (model) => {
+function testModelUsingC(model) {
   try {
     execSync(
-      //`./llama3pure -model "${model}" -prompt "Tell me in one line what Microsoft is." -max_tokens -1 -context_size 2048`,
-      `./llama3pure -model "${model}" -chathistory tests.txt -max_tokens -1 -context_size 2048`,
+      // './llama3pure -model "' +
+      //   model +
+      //   '" -prompt "Tell me in one line what Microsoft is." -max_tokens -1 -context_size 2048',
+      './llama3pure -model "' +
+        model +
+        '" -chathistory tests.txt -max_tokens -1 -context_size 2048',
       {
         stdio: "inherit",
       }
     )
   } catch (error) {
+    // eslint-disable-next-line no-console
     console.log(error.message)
   }
 }
 
-const testModelUsingNode = (model) => {
+function testModelUsingNode(model) {
   const modelPath = path.resolve(__dirname, model)
 
   llama3pure({
@@ -143,7 +148,7 @@ const perfColumns = [
 // first question is sent back in the history of the second one. with exactPeak, it is the
 // run that looks for the exact peaks: it forces a collection on every token, so its
 // times are not valid and only its two peak columns are used
-const testPerformanceOfModel = (engineFile, modelName, exactPeak) => {
+function testPerformanceOfModel(engineFile, modelName, exactPeak) {
   loadEngine(engineFile)
 
   const MB = 1024 * 1024
@@ -159,7 +164,7 @@ const testPerformanceOfModel = (engineFile, modelName, exactPeak) => {
   let modelBytes = 0
   let heapPeak = 0
   let buffersPeak = 0
-  const exactCounters = () => {
+  function exactCounters() {
     const tStart = performance.now()
     collect()
     const usage = process.memoryUsage()
@@ -197,12 +202,12 @@ const testPerformanceOfModel = (engineFile, modelName, exactPeak) => {
   llama3pure({
     type: "load",
     model: buf,
-    cbRender: (token) => {
+    cbRender: function (token) {
       tLastToken = performance.now()
       if (tokenCount === 0) {
         tFirstToken = tLastToken
       }
-      tokenCount++
+      tokenCount = tokenCount + 1
       reply = reply + token
       const r = process.memoryUsage().rss
       if (r > mPeak) {
@@ -227,7 +232,7 @@ const testPerformanceOfModel = (engineFile, modelName, exactPeak) => {
   // one turn: the memory after it and the times of its prefill, first token and tokens.
   // first token = prefill + one single-token pass, so the prefill is the time to the
   // first token minus the average time of a single-token pass
-  const runTurn = (chatHistory) => {
+  function runTurn(chatHistory) {
     tokenCount = 0
     reply = ""
 
@@ -304,7 +309,7 @@ const testPerformanceOfModel = (engineFile, modelName, exactPeak) => {
   ]
 
   const result = {}
-  perfColumns.forEach((column, index) => {
+  perfColumns.forEach(function (column, index) {
     result[column] = row[index]
   })
 
@@ -313,10 +318,12 @@ const testPerformanceOfModel = (engineFile, modelName, exactPeak) => {
 
 // the average of a column in the rounds of an engine, or null when a round of the model
 // failed or the column is missing
-const perfAverage = (rounds, model, column) => {
+function perfAverage(rounds, model, column) {
   let sum = 0
-  for (let i = 0; i < rounds.length; i++) {
-    const row = rounds[i].find((item) => item.Model === model)
+  for (let i = 0; i < rounds.length; i = i + 1) {
+    const row = rounds[i].find(function (item) {
+      return item.Model === model
+    })
     if (!row || row.Error || row[column] === undefined) {
       return null
     }
@@ -327,11 +334,13 @@ const perfAverage = (rounds, model, column) => {
 
 // the lowest and the highest value of a column in the rounds of an engine, or null
 // when a round of the model failed or the column is missing
-const perfRange = (rounds, model, column) => {
+function perfRange(rounds, model, column) {
   let min = Infinity
   let max = -Infinity
-  for (let i = 0; i < rounds.length; i++) {
-    const row = rounds[i].find((item) => item.Model === model)
+  for (let i = 0; i < rounds.length; i = i + 1) {
+    const row = rounds[i].find(function (item) {
+      return item.Model === model
+    })
     if (!row || row.Error || row[column] === undefined) {
       return null
     }
@@ -343,12 +352,16 @@ const perfRange = (rounds, model, column) => {
 }
 
 // true when a reply column is the same text in every round of both engines
-const perfSameReplies = (baseRounds, devRounds, model, column) => {
-  const replies = baseRounds.concat(devRounds).map((round) => {
-    const row = round.find((item) => item.Model === model)
+function perfSameReplies(baseRounds, devRounds, model, column) {
+  const replies = baseRounds.concat(devRounds).map(function (round) {
+    const row = round.find(function (item) {
+      return item.Model === model
+    })
     return row ? row[column] : undefined
   })
-  return replies.every((reply) => reply !== undefined && reply === replies[0])
+  return replies.every(function (reply) {
+    return reply !== undefined && reply === replies[0]
+  })
 }
 
 // the report of the dev engine with respect to the engine: per model, the columns where
@@ -356,7 +369,7 @@ const perfSameReplies = (baseRounds, devRounds, model, column) => {
 // percentage of difference between the averages of the rounds. a difference has no
 // overlap when every round of one engine is on the same side of every round of the
 // other one; with overlap, the rounds of both engines are mixed
-const perfReport = (baseRounds, devRounds, perfModels) => {
+function perfReport(baseRounds, devRounds, perfModels) {
   const lines = []
   const totals = {
     better: 0,
@@ -366,10 +379,10 @@ const perfReport = (baseRounds, devRounds, perfModels) => {
     betterNoOverlap: 0,
     worseNoOverlap: 0,
   }
-  const columns = perfColumns.filter(
-    (column) => column.startsWith("RAM ") || column.startsWith("Speed ")
-  )
-  const percent = (base, dev) => {
+  const columns = perfColumns.filter(function (column) {
+    return column.startsWith("RAM ") || column.startsWith("Speed ")
+  })
+  function percent(base, dev) {
     const value = base !== 0 ? (dev / base - 1) * 100 : 0
     return (value > 0 ? "+" : "") + value.toFixed(2) + " %"
   }
@@ -384,7 +397,7 @@ const perfReport = (baseRounds, devRounds, perfModels) => {
       " rounds per engine)"
   )
 
-  perfModels.forEach((model) => {
+  perfModels.forEach(function (model) {
     const groups = {
       Faster: [],
       Slower: [],
@@ -395,7 +408,7 @@ const perfReport = (baseRounds, devRounds, perfModels) => {
       "Not measured": [],
     }
 
-    columns.forEach((column) => {
+    columns.forEach(function (column) {
       const isRam = column.startsWith("RAM ")
       const base = perfAverage(baseRounds, model, column)
       const dev = perfAverage(devRounds, model, column)
@@ -403,34 +416,38 @@ const perfReport = (baseRounds, devRounds, perfModels) => {
       const devRange = perfRange(devRounds, model, column)
       // the exact peaks come from one run per engine: there are no rounds to compare
       const oneRun = column === "RAM heap peak" || column === "RAM buffers peak"
-      const note = (noOverlap) =>
-        oneRun ? " (one run per engine)" : noOverlap ? " (no overlap)" : " (overlap)"
+      function note(noOverlap) {
+        if (oneRun) {
+          return " (one run per engine)"
+        }
+        return noOverlap ? " (no overlap)" : " (overlap)"
+      }
       if (base === null || dev === null) {
         groups["Not measured"].push(column)
-        totals.missing++
+        totals.missing = totals.missing + 1
       } else if (dev < base) {
         const noOverlap = !oneRun && devRange.max < baseRange.min
         groups[isRam ? "Less RAM" : "Faster"].push(
           column + " " + percent(base, dev) + note(noOverlap)
         )
-        totals.better++
-        totals.betterNoOverlap += noOverlap ? 1 : 0
+        totals.better = totals.better + 1
+        totals.betterNoOverlap = totals.betterNoOverlap + (noOverlap ? 1 : 0)
       } else if (dev > base) {
         const noOverlap = !oneRun && devRange.min > baseRange.max
         groups[isRam ? "More RAM" : "Slower"].push(
           column + " " + percent(base, dev) + note(noOverlap)
         )
-        totals.worse++
-        totals.worseNoOverlap += noOverlap ? 1 : 0
+        totals.worse = totals.worse + 1
+        totals.worseNoOverlap = totals.worseNoOverlap + (noOverlap ? 1 : 0)
       } else {
         groups[isRam ? "Same RAM" : "Same speed"].push(column + " 0.00 %")
-        totals.equal++
+        totals.equal = totals.equal + 1
       }
     })
 
     lines.push("")
     lines.push(model)
-    Object.keys(groups).forEach((group) => {
+    Object.keys(groups).forEach(function (group) {
       if (groups[group].length > 0) {
         lines.push("  " + group + ": " + groups[group].join(", "))
       }
@@ -470,7 +487,7 @@ const perfReport = (baseRounds, devRounds, perfModels) => {
 // one model in a process of its own: its results, or null when it failed. the engine is
 // given as 0 or 1 and not by its name: the arguments are in the heap, and a longer name
 // would count as more heap in use
-const runPerformanceOfModel = (engineFile, model, exactPeak) => {
+function runPerformanceOfModel(engineFile, model, exactPeak) {
   const result = spawnSync(
     process.execPath,
     [
@@ -494,26 +511,29 @@ const runPerformanceOfModel = (engineFile, model, exactPeak) => {
 // them. after the rounds, one more run per engine and model looks for the exact peaks,
 // which are the same in every round. nothing is saved: the report of the dev engine
 // with respect to the engine is printed at the end
-const testPerformance = (requestedModels) => {
+function testPerformance(requestedModels) {
   if (!fs.existsSync(path.resolve(__dirname, ENGINE_DEV))) {
+    // eslint-disable-next-line no-console
     console.log(ENGINE_DEV + " was not found: there is nothing to compare.")
     return
   }
 
   const perfModels = (requestedModels.length > 0 ? requestedModels : models).filter(
-    (model) => fs.existsSync(path.resolve(__dirname, model))
+    function (model) {
+      return fs.existsSync(path.resolve(__dirname, model))
+    }
   )
   const results = {}
 
   results[ENGINE] = []
   results[ENGINE_DEV] = []
 
-  for (let round = 0; round < PERF_ROUNDS; round++) {
-    ;[ENGINE, ENGINE_DEV].forEach((engineFile) => {
+  for (let round = 0; round < PERF_ROUNDS; round = round + 1) {
+    ;[ENGINE, ENGINE_DEV].forEach(function (engineFile) {
       const rows = []
       results[engineFile].push(rows)
 
-      perfModels.forEach((model) => {
+      perfModels.forEach(function (model) {
         rows.push(
           runPerformanceOfModel(engineFile, model, false) || {
             Model: model,
@@ -524,12 +544,14 @@ const testPerformance = (requestedModels) => {
     })
   }
 
-  perfModels.forEach((model) => {
-    ;[ENGINE, ENGINE_DEV].forEach((engineFile) => {
+  perfModels.forEach(function (model) {
+    ;[ENGINE, ENGINE_DEV].forEach(function (engineFile) {
       const peaks = runPerformanceOfModel(engineFile, model, true)
       if (peaks) {
-        results[engineFile].forEach((rows) => {
-          const row = rows.find((item) => item.Model === model)
+        results[engineFile].forEach(function (rows) {
+          const row = rows.find(function (item) {
+            return item.Model === model
+          })
           if (row && !row.Error) {
             row["RAM heap peak"] = peaks["RAM heap peak"]
             row["RAM buffers peak"] = peaks["RAM buffers peak"]
@@ -539,30 +561,37 @@ const testPerformance = (requestedModels) => {
     })
   })
 
+  // eslint-disable-next-line no-console
   console.log(perfReport(results[ENGINE], results[ENGINE_DEV], perfModels))
 }
 
-const testAllModels = () => {
-  const availableModels = models.filter((model) => fs.existsSync(model))
+function testAllModels() {
+  const availableModels = models.filter(function (model) {
+    return fs.existsSync(model)
+  })
 
   const jsBuildExists = fs.existsSync(ENGINE)
   const nativeBuildExists =
     fs.existsSync("llama3pure") || fs.existsSync("llama3pure.exe")
 
   if (nativeBuildExists && availableModels.length > 0) {
+    // eslint-disable-next-line no-console
     console.log("\x1b[1mRunning C tests...\x1b[0m")
 
     availableModels.forEach(function (model) {
+      // eslint-disable-next-line no-console
       console.log("\x1b[1m" + model + "\x1b[0m")
       testModelUsingC(model)
     })
   }
 
   if (jsBuildExists && availableModels.length > 0) {
+    // eslint-disable-next-line no-console
     console.log("\x1b[1mRunning Node.js tests...\x1b[0m")
     loadEngine(ENGINE)
 
     availableModels.forEach(function (model) {
+      // eslint-disable-next-line no-console
       console.log("\x1b[1m" + model + "\x1b[0m")
       testModelUsingNode(model)
     })
