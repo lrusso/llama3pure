@@ -5070,6 +5070,13 @@ char* decode_sentencepiece(const char* str) {
     char* result = malloc(len + 1);
     if (!result) return NULL;
 
+    // Byte tokens (<0xNN>): the byte itself, a character is several of them
+    if (len == 6 && strncmp(str, "<0x", 3) == 0) {
+        result[0] = (char)strtol(str + 3, NULL, 16);
+        result[1] = '\0';
+        return result;
+    }
+
     int out_idx = 0;
     const unsigned char* ptr = (const unsigned char*)str;
 
@@ -5255,6 +5262,21 @@ static size_t char_run(const unsigned char* s, int kind, int max) {
     int len;
     while (max-- > 0 && char_kind(s + n, &len) == kind) n += len;
     return n;
+}
+
+// Remove the spaces and line breaks around a message, as the chat templates do
+static void trim_text(char* s) {
+    size_t n = strlen(s);
+    size_t start = char_run((const unsigned char*)s, CHAR_SPACE, INT_MAX);
+    int len;
+    while (n > start) {
+        size_t k = n - 1;
+        while (k > start && ((unsigned char)s[k] & 0xc0) == 0x80) k--;
+        if (char_kind((const unsigned char*)s + k, &len) != CHAR_SPACE) break;
+        n = k;
+    }
+    if (s[n]) s[n] = '\0';
+    if (start) memmove(s, s + start, n - start + 1);
 }
 
 // Bytes of the first word of s with the rule of Llama 3: contractions, letters
@@ -6530,6 +6552,9 @@ int main(int argc, char *argv[]) {
     prompt_tokens = (int*)malloc(config.seq_len * sizeof(int));
     tokenizer.prompt_capacity = config.seq_len;
 
+    // The Llama template also trims the system prompt
+    if (!config.is_gemma3) trim_text(system_prompt);
+
     if (chat_history_file != NULL) {
         // Read chat history from file
         FILE* f = fopen(chat_history_file, "rb");
@@ -6559,7 +6584,10 @@ int main(int argc, char *argv[]) {
         // Without one, the -system_prompt argument is used
         const char* history_system_prompt = system_prompt;
         for (int m = 0; m < msg_count; m++) {
-            if (strcmp(messages[m].role, "system") == 0) history_system_prompt = messages[m].content;
+            int is_system = strcmp(messages[m].role, "system") == 0;
+            // The Gemma template doesn't trim the system prompt
+            if (!is_system || !config.is_gemma3) trim_text(messages[m].content);
+            if (is_system) history_system_prompt = messages[m].content;
         }
 
         if (config.is_gemma3) {
@@ -6573,6 +6601,7 @@ int main(int argc, char *argv[]) {
     } else if (prompt != NULL) {
         // Use chat template for instruct models
         if (use_chat_template) {
+            trim_text(prompt);
             if (config.is_gemma3) {
                 // Use Gemma3 chat template
                 encode_gemma3_chat(prompt, system_prompt, prompt_tokens, &num_prompt_tokens);
