@@ -11,7 +11,7 @@ Three inference engines for Llama 3: pure C for desktop systems, pure JavaScript
 - [Running the engine (macOS / Linux / Windows)](#running-the-engine-macos--linux--windows)
 - [Running in Node.js](#running-in-nodejs)
 - [Running in Web Environments](#running-in-web-environments)
-- [Suggested Models and Engines](#suggested-models-and-engines)
+- [Tested Models and Engines](#tested-models-and-engines)
 - [Special Keys](#special-keys)
 - [Author's Notes](#authors-notes)
 - [Credits](#based-on-the-work-of)
@@ -248,7 +248,7 @@ A standalone version is available [here](https://lrusso.github.io/llama3pure/lla
 
 In both versions, the gear icon opens the settings: the theme (automatic, light or dark) and the context size, which can be chosen until a model is loaded.
 
-## Suggested Models and Engines
+## Tested Models and Engines
 
 | MODEL                                                                                                                                                     |  C  | NODE.JS | WEB |
 | :-------------------------------------------------------------------------------------------------------------------------------------------------------- | :-: | :-----: | :-: |
