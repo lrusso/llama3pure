@@ -288,6 +288,7 @@
           context_max: "Model maximum",
           error_filesize:
             "Error. Due to universal browser memory constraints regarding ArrayBuffer size limits, this Web engine can only read GGUF files up to 2 GB.",
+          error_read: "Error. The file could not be read.",
           error_download: "Error. Something went wrong during the download process.",
           error_model:
             "Error. The model could not be loaded: only Llama 3 and Gemma 3 GGUF files with Q8_0 weights are supported.",
@@ -325,6 +326,7 @@
           context_max: "M\xE1ximo del modelo",
           error_filesize:
             "Error. Debido a las restricciones de memoria de los navegadores con el tama\xF1o de los ArrayBuffer, este motor Web no puede leer archivos GGUF que superen los 2 GB.",
+          error_read: "Error. No se pudo leer el archivo.",
           error_download:
             "Error. Ha ocurrido un problema durante el proceso de descarga.",
           error_model:
@@ -389,6 +391,7 @@
       var worker = null
       var loadingMessage = null
       var workerDownload = null
+      var workerFile = null
       var reply = ""
       var stableReplyLength = 0
       var stableReplyNodes = 0
@@ -510,16 +513,22 @@
               break
 
             case "read":
-              // the worker needs a part of the model that is being downloaded
-              downloadPiece(data.at, data.length, 3)
+              // the worker needs a part of the model
+              if (workerFile) {
+                readPiece(data.at, data.length)
+              } else {
+                downloadPiece(data.at, data.length, 3)
+              }
               break
 
             case "error":
               // the memory of the worker is released
               worker.terminate()
-              loadingMessage.innerText = t(
-                data.error === "read" ? "error_download" : "error_model"
-              )
+              if (data.error !== "read") {
+                loadingMessage.innerText = t("error_model")
+              } else {
+                loadingMessage.innerText = t(workerFile ? "error_read" : "error_download")
+              }
               break
 
             case "loaded":
@@ -663,9 +672,10 @@
         }
 
         workerDownload = null
+        workerFile = null
 
-        // a picked file and a download are read by the worker, piece by piece, so
-        // the whole file doesn't have to be in the memory of the page
+        // the worker asks for a picked file or a download piece by piece, so the whole
+        // file doesn't have to be in memory
         if (isBuffer) {
           message.model = data
           worker.postMessage(message, [data])
@@ -676,7 +686,9 @@
           message.size = data.size
           worker.postMessage(message)
         } else {
-          message.file = data[0]
+          workerFile = data[0]
+          message.isRemote = true
+          message.size = workerFile.size
           worker.postMessage(message)
         }
       }
@@ -1899,7 +1911,23 @@
         head.send()
       }
 
-      // the worker asks for the model piece by piece, and every piece is transferred
+      // the page reads the picked file, because safari doesn't let the worker of a
+      // data: url read it. every piece is transferred to the worker
+      function readPiece(at, length) {
+        var reader = new FileReader()
+
+        reader.addEventListener("load", function () {
+          worker.postMessage({ type: "piece", buffer: reader.result }, [reader.result])
+        })
+
+        reader.addEventListener("error", function () {
+          worker.postMessage({ type: "piece", buffer: null })
+        })
+
+        reader.readAsArrayBuffer(workerFile.slice(at, at + length))
+      }
+
+      // the worker asks for the download piece by piece, and every piece is transferred
       // to it, so the entire model is never in the memory of the page. no fetch here
       // because the entire project is compatible with pre 2015 environments.
       function downloadPiece(at, length, retries) {

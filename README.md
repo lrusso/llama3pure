@@ -240,7 +240,7 @@ worker.onmessage = function (e) {
 
 When the prompt doesn't fit in the context (or in `maxTokens`), nothing is generated: `complete` is emitted with `output` set to `null`, together with `promptTokens` (tokens of the prompt) and `tokenLimit` (the limit that was exceeded).
 
-To load a model while it is being downloaded, send `isRemote: true` and `size` (the bytes of the file) instead of `file`. The Worker asks for every piece with `{ type: "read", at, length }`, and the page answers with `{ type: "piece", buffer }`, where `buffer` is the ArrayBuffer of those bytes, or `null` if they couldn't be downloaded.
+If the Worker is created from a `data:` URL, Safari doesn't let it read files. In that case, or to load a model while it is being downloaded, send `isRemote: true` and `size` (the bytes of the file) instead of `file`. The Worker asks for every piece with `{ type: "read", at, length }`, and the page answers with `{ type: "piece", buffer }`, where `buffer` is the ArrayBuffer of those bytes, or `null` if they couldn't be read.
 
 Try the Web engine [here](https://lrusso.github.io/llama3pure/llama3pure-web-demo.htm).
 

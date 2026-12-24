@@ -56,7 +56,7 @@ One file, no imports, written in ES5. It is organized in sections, in this order
 
 **Entry point.** The function `llama3pure(data)` receives a message object:
 
-- `{ type: "load", model: ArrayBuffer, ... }` parses the file and prepares the model. In a Worker, instead of `model`, it can have `file` (a `File`, read in pieces with `FileReaderSync`) or `isRemote: true` with `size` (a download, see below). Optional fields: `cbRender`, `systemPrompt`, `maxTokens`, `contextSize`, `temperature`, `topP`, `topK`.
+- `{ type: "load", model: ArrayBuffer, ... }` parses the file and prepares the model. In a Worker, instead of `model`, it can have `file` (a `File`, read in pieces with `FileReaderSync`) or `isRemote: true` with `size` (the page gives the pieces, see below). Optional fields: `cbRender`, `systemPrompt`, `maxTokens`, `contextSize`, `temperature`, `topP`, `topK`.
 - `{ type: "piece", buffer: ArrayBuffer }` is the answer of the page to a `read` message; `buffer` is `null` when the download failed.
 - `{ type: "generate", chatHistory: [...] }` encodes the chat and produces a reply.
 
@@ -69,7 +69,7 @@ The engine has no user-facing text. Error situations are reported as data (for e
 
 **Memory.** In JavaScript mode the model `ArrayBuffer` is the only large block: the weights are read through typed-array views over it. With WebGL the file is never whole in RAM: it is read forward only, in pieces of 8 MB (a file) or 16 MB (a download), every piece goes to the textures, and only the header of the file stays. Everything else is small and allocated on first use: the vocabulary tables, the prefill buffers (released when the prefill ends), the logits and the generation scratch, and the KV cache (grown on demand). The scratch is written over the metadata of the file that the engine does not use (`idleOffset`, `idleBytes`), so the engine writes in the buffer it receives; `parseGGUF` leaves it so that it can be parsed again.
 
-**Load.** `loadSource` runs the load in steps: the header, the textures and, when WebGL can't be used, the whole file for the JavaScript mode. A step stops when it needs bytes that are not in memory (`sourceHas`) and goes on when they arrive (`continueLoad`). The page does the downloads because the Worker of a `data:` URL has no origin and the servers refuse its requests. Do not use synchronous requests: Chrome keeps the bytes of all of them in RAM.
+**Load.** `loadSource` runs the load in steps: the header, the textures and, when WebGL can't be used, the whole file for the JavaScript mode. A step stops when it needs bytes that are not in memory (`sourceHas`) and goes on when they arrive (`continueLoad`). The pages read the picked files and do the downloads because the Worker of a `data:` URL has no origin: Safari does not let it read files and the servers refuse its requests. Do not use synchronous requests: Chrome keeps the bytes of all of them in RAM.
 
 **Kernels of the JavaScript mode.** Almost all the time of a run is spent in the matrix kernels, so they are written for the JIT compilers of the browsers:
 
@@ -113,7 +113,7 @@ After any change to this file, rebuild with `make llama3pure` and test with that
 A single-page chat application in one file, with its styles and script inside, written in ES5.
 
 - It creates a Web Worker from `llama3pure-js-engine.js`, so it must be served by a web server next to that file.
-- The model is chosen from disk (the `File` goes to the worker, which reads it in pieces) or downloaded from a URL in pieces with `XMLHttpRequest` range requests: the worker asks for every piece and the page transfers it (`downloadPiece`), so the model is never whole in the memory of the page. When the server does not give the size or ignores the ranges, the file is downloaded whole and its `ArrayBuffer` is transferred to the worker.
+- The model is chosen from disk (read in pieces with `FileReader`, in `readPiece`) or downloaded from a URL in pieces with `XMLHttpRequest` range requests (`downloadPiece`): the worker asks for every piece and the page transfers it, so the model is never whole in the memory of the page. When the server does not give the size or ignores the ranges, the file is downloaded whole and its `ArrayBuffer` is transferred to the worker.
 - It keeps the chat history, sends it whole with every `generate` message and renders the reply while the `token` messages arrive (Markdown to HTML, code blocks with a copy button). Several spaces between two words are shown as one, except in the code and in the indentation of the lines; the history keeps the reply as the model wrote it.
 - A reply can be regenerated, alternative replies can be browsed, and the last prompt can be edited.
 - The settings (gear icon) hold the theme and the context size, which can be changed until a model is loaded.
