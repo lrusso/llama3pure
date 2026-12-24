@@ -317,6 +317,8 @@ In both versions, the gear icon opens the settings: the theme (automatic, light 
 
 - Using quantizations below Q4 is generally discouraged because the loss in logic and coherence makes them nearly unusable for most tasks.
 
+- In Node.js and Web environments, the matrix multiplications of the Q8_0 models run in a small WebAssembly SIMD function, written by hand inside the JavaScript engine, with no compilers or dependencies. With Gemma-3-1B-it-Q8_0 in Node.js, it generates tokens about 3.7 times faster than the JavaScript code alone. When WebAssembly SIMD isn't available (it requires Chrome 91, Firefox 89, Safari 16.4 or later), the engine uses the JavaScript code.
+
 - Due to universal browser memory constraints regarding ArrayBuffer size limits, the Web engine can only read GGUF files up to 2 GB.
 
 - There isn't a Python engine because a ported and pure version would be very slow. Using NumPy wouldn't make sense because it uses C under the hood, and for that, there is already a C engine.
