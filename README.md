@@ -317,7 +317,7 @@ In both versions, the gear icon opens the settings: the theme (automatic, light 
 
 - Using quantizations below Q4 is generally discouraged because the loss in logic and coherence makes them nearly unusable for most tasks.
 
-- In Web environments, the prompts of the Q8_0 models are read with the GPU: the matrix multiplications of the prompt run in WebGL 2 (or in WebGL 1 when WebGL 2 isn't available), and the response is generated in JavaScript. This makes long prompts much faster, and in Chrome it uses about 250 MB more of RAM while the prompt is being read. When WebGL isn't available, and in Node.js, everything runs in JavaScript.
+- In Web environments, the prompts of the Q8_0 models are read with the GPU: the matrix multiplications of the prompt run in WebGL 2 (or in WebGL 1 when WebGL 2 isn't available), and the response is generated in JavaScript. This makes long prompts much faster (in Chrome, on an Apple M4 Pro, a prompt of 2,600 characters with Gemma 3 1B takes 12 seconds to get the first token instead of 67), and in Chrome it uses about 250 MB more of RAM while the prompt is being read, which is released a few seconds later. When WebGL isn't available, and in Node.js, everything runs in JavaScript.
 
 - Due to universal browser memory constraints regarding ArrayBuffer size limits, the Web engine can only read GGUF files up to 2 GB.
 
