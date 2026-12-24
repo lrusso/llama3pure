@@ -2189,7 +2189,7 @@ function buildWasmQ8() {
     c.push.apply(c, arguments)
   }
   // Locals: 0-6 parameters, 7 x position, 8-11 rows, 12-15 row sums,
-  // 16-19 block sums, 20 x values
+  // 16-19 block sums, 20 x values, 21 weights
   op(0x03, 0x40) // loop over groups of 4 rows
   op(0x20, 0, 0x21, 8)
   for (r = 1; r < 4; r = r + 1) {
@@ -2203,11 +2203,16 @@ function buildWasmQ8() {
   for (var g = 0; g < 4; g = g + 1) {
     op(0x20, 7, 0xfd, 0x00, 1, g * 16, 0x21, 20) // v128.load 8 x values
     for (r = 0; r < 4; r = r + 1) {
-      op(0x20, 8 + r, 0xfd, 0x01, 0, 2 + g * 8) // load8x8_s weights
-      op(0x20, 20, 0xfd, 0xba, 1) // dot_i16x8_s: products added in pairs
+      op(0x20, 8 + r, 0xfd, 0x01, 0, 2 + g * 8, 0x21, 21) // load8x8_s weights
       if (g > 0) {
-        op(0x20, 16 + r, 0xfd, 0xae, 1) // + block sum
+        op(0x20, 16 + r)
       }
+      // block sum + low products + high products (extmul + add: V8 fuses them)
+      op(0x20, 20, 0x20, 21, 0xfd, 0xbc, 1)
+      if (g > 0) {
+        op(0xfd, 0xae, 1)
+      }
+      op(0x20, 20, 0x20, 21, 0xfd, 0xbd, 1, 0xfd, 0xae, 1)
       op(0x21, 16 + r)
     }
   }
@@ -2240,7 +2245,7 @@ function buildWasmQ8() {
   m.push(127, 127, 125, 0, 2, 8, 1, 1, 97, 1, 98, 2, 0, 5, 3, 2, 1, 0)
   m.push(7, 5, 1, 1, 102, 0, 0)
   m.push(10, ((n + 3) & 127) | 128, (n + 3) >> 7, 1, (n & 127) | 128, n >> 7)
-  m.push(2, 5, 127, 9, 123)
+  m.push(2, 5, 127, 10, 123)
   return new Uint8Array(m.concat(c))
 }
 
@@ -2284,7 +2289,9 @@ function matmulQ8_0Wasm(outs, xs, qw, batchSize) {
   if (wasmQ8 === false || (rows & 3) !== 0 || (cols & 31) !== 0 || rowSize > 16384) {
     return false
   }
-  var step = Math.min(4096, Math.floor(65536 / rowSize)) & ~3
+  var step = Math.min(2048, Math.floor(65536 / rowSize)) & ~3
+  // Results are kept in the memory (2048 per input) and copied out together
+  var part = Math.floor(2048 / step) * step
   for (var first = 0; first < batchSize; first = first + 6) {
     var nTok = Math.min(6, batchSize - first)
     for (var b = 0; b < nTok; b = b + 1) {
@@ -2294,11 +2301,15 @@ function matmulQ8_0Wasm(outs, xs, qw, batchSize) {
       var n = Math.min(step, rows - i)
       var off = qw.dataOffset + i * rowSize
       var end = 262144 + n * rowSize
+      var o = i % part
       wasmQ8.u8.set(ggufUint8.subarray(off, off + n * rowSize), 262144)
       for (var b = 0; b < nTok; b = b + 1) {
         var x = b * 32768
-        wasmQ8.run(262144, end, 196608, rowSize, x, x + cols * 2, wasmQ8.scales[b])
-        outs[first + b].set(wasmQ8.f32.subarray(49152, 49152 + n), i)
+        wasmQ8.run(262144, end, 196608 + b * 8192 + o * 4, rowSize, x, x + cols * 2, wasmQ8.scales[b])
+        if (o + n === part || i + n === rows) {
+          var res = 49152 + b * 2048
+          outs[first + b].set(wasmQ8.f32.subarray(res, res + o + n), i - o)
+        }
       }
     }
   }
