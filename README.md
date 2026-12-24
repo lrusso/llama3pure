@@ -56,7 +56,7 @@ llama3pure.exe -model Llama3.gguf -chathistory chat.txt
 | -top_k         |    No    | Top-K sampling. Only the K most probable tokens are considered at each step.                            |               40               |
 | -debug         |    No    | Show detailed model loading and performance logs (including tok/s).                                     |            disabled            |
 
-Sample chat history in [tests.txt](https://github.com/lrusso/llama3pure/blob/main/tests.txt). A message with `"type": "system"` sets the system prompt, taking precedence over `-system_prompt`.
+Sample chat history in [tests.txt](https://github.com/lrusso/llama3pure/blob/main/tests.txt). A message with `"type": "system"` sets the system prompt, taking precedence over `-system_prompt`. The spaces and line breaks around the user and model messages are removed before they are sent to the model.
 
 When the prompt doesn't fit in the context (or in `-max_tokens`), nothing is generated and the engine prints `Context length exceeded: the prompt has N tokens and the limit is M.`
 
@@ -133,10 +133,10 @@ llama3pure({
 })
 ```
 
-| Parameter   |  Type  | Required | Description                                             |
-| :---------- | :----: | :------: | :------------------------------------------------------ |
-| type        | string |   Yes    | Must be `generate`.                                     |
-| chatHistory | array  |   Yes    | Array of message objects representing the conversation. |
+| Parameter   |  Type  | Required | Description                                                                                                                        |
+| :---------- | :----: | :------: | :--------------------------------------------------------------------------------------------------------------------------------- |
+| type        | string |   Yes    | Must be `generate`.                                                                                                                |
+| chatHistory | array  |   Yes    | Array of message objects representing the conversation. The spaces and line breaks around the user and model messages are removed. |
 
 When the prompt doesn't fit in the context (or in `maxTokens`), nothing is generated and `cbRender` isn't called.
 
@@ -201,10 +201,10 @@ worker.postMessage({
 })
 ```
 
-| Parameter   |  Type  | Required | Description                                             |
-| :---------- | :----: | :------: | :------------------------------------------------------ |
-| type        | string |   Yes    | Must be `generate`.                                     |
-| chatHistory | array  |   Yes    | Array of message objects representing the conversation. |
+| Parameter   |  Type  | Required | Description                                                                                                                        |
+| :---------- | :----: | :------: | :--------------------------------------------------------------------------------------------------------------------------------- |
+| type        | string |   Yes    | Must be `generate`.                                                                                                                |
+| chatHistory | array  |   Yes    | Array of message objects representing the conversation. The spaces and line breaks around the user and model messages are removed. |
 
 - Step 3: Receiving messages from the Worker
 
