@@ -2156,7 +2156,7 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
   if (kind === 1) {
     // Q8_0 through WebGL (not with K-quants in the model, it does not fill their
     // staging, nor for a few tokens) or the Int32 row dequantizer
-    if (weights.hasKQuant || batchSize < 8 || !matmulQ8_0Gpu(outs, xs, qw, batchSize)) {
+    if (!matmulQ8_0Gpu([outs], xs, [qw], batchSize)) {
       matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, deqRowQ8_0I32, qw.view)
     }
   } else if (kind === 3) {
@@ -2180,28 +2180,28 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
 // false = not available (the JavaScript kernels are used)
 var gpu = null
 
-// One pixel: 4 rows (i) by one token (j). k: position in the row in words of 4
-// bytes; 17 words hold 64 weights and their 2 scales. x has zeros at the scales
+// One pixel: 4 rows by one token. q: strip of rows, f: lines of a folded row, k:
+// position in the line in words of 4 bytes; 17 words hold 64 weights and their 2
+// scales. x has zeros at the scales
 var GPU_SHADER =
   "precision highp float;precision highp int;" +
-  "uniform sampler2D w;uniform sampler2D x;uniform int n;" +
+  "uniform sampler2D w;uniform sampler2D x;uniform int n;uniform int f;" +
   "vec4 get(int k,int r){vec4 v=255.*texture2D(w," +
-  "(vec2(k,r)+.5)/vec2(2048,1024));return v-256.*step(127.5,v);}" +
-  "vec4 dots(int k,int r,vec4 v){return vec4(dot(get(k,r),v)," +
-  "dot(get(k,r+1),v),dot(get(k,r+2),v),dot(get(k,r+3),v));}" +
-  // FP16 to float
-  "float scale(vec2 b){b=floor(b+.5);b+=256.*(1.-step(0.,b));float h=b.x+256.*b.y," +
-  "e=floor(h/1024.);h-=e*1024.;" +
-  "return e>0.?(h+1024.)*exp2(e-25.):h*exp2(-24.);}" +
-  "void main(){int i=int(gl_FragCoord.x)*4,q=i/1024,r=i-q*1024,p=q*n;" +
-  "vec4 o=vec4(0);for(int k=0;k<2048;k+=17){if(k>=n)break;" +
-  "vec4 a=vec4(0),b=vec4(0);for(int c=0;c<17;c++){" +
-  "vec4 d=dots(p+k+c,r,texture2D(x,vec2((float(k+c)+.5)/2048.,gl_FragCoord.y/32.)));" +
-  "if(c<9)a+=d;else b+=d;}" +
-  "o+=a*vec4(scale(get(p+k,r).xy),scale(get(p+k,r+1).xy)," +
-  "scale(get(p+k,r+2).xy),scale(get(p+k,r+3).xy))" +
-  "+b*vec4(scale(get(p+k+8,r).zw),scale(get(p+k+8,r+1).zw)," +
-  "scale(get(p+k+8,r+2).zw),scale(get(p+k+8,r+3).zw));}gl_FragColor=o;}"
+  "(vec2(k,r)+.5)/vec2(1840,1152));return v-256.*step(127.5,v);}" +
+  "mat4 rows(int k,int r){return mat4(get(k,r),get(k,r+f),get(k,r+2*f),get(k,r+3*f));}" +
+  // FP16 to float, 4 at once
+  "vec4 scale(vec4 a,vec4 b){a=floor(a+.5);a+=256.*(1.-step(0.,a));" +
+  "b=floor(b+.5);b+=256.*(1.-step(0.,b));vec4 h=a+256.*b,e=floor(h/1024.);h-=e*1024.;" +
+  "return mix(h*exp2(-24.),(h+1024.)*exp2(e-25.),step(.5,e));}" +
+  "void main(){int i=int(gl_FragCoord.x),q=i/288,g=(i-q*288)/f,s=i-q*288-g*f,r=g*4*f+s,p=q*n;" +
+  "float y=(float(int(gl_FragCoord.y)*f+s)+.5)/128.;vec4 o=vec4(0);" +
+  "for(int k=0;k<544;k+=17){if(k>=n)break;vec4 a=vec4(0),b=a,u,v;mat4 m;" +
+  "for(int c=0;c<9;c++){m=rows(p+k+c,r);" +
+  "if(c==0)u=scale(vec4(m[0].x,m[1].x,m[2].x,m[3].x),vec4(m[0].y,m[1].y,m[2].y,m[3].y));" +
+  "a+=texture2D(x,vec2((float(k+c)+.5)/544.,y))*m;}" +
+  "v=scale(vec4(m[0].z,m[1].z,m[2].z,m[3].z),vec4(m[0].w,m[1].w,m[2].w,m[3].w));" +
+  "for(int c=9;c<17;c++)b+=texture2D(x,vec2((float(k+c)+.5)/544.,y))*rows(p+k+c,r);" +
+  "o+=a*u+b*v;}gl_FragColor=o;}"
 
 function createGpu() {
   gpu = false
@@ -2232,6 +2232,9 @@ function createGpu() {
     gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, gl.RGBA, type, null)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    // WebGL 1 needs these two when the size is not a power of 2
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
     return t
   }
   var program = gl.createProgram()
@@ -2249,7 +2252,7 @@ function createGpu() {
   gl.enableVertexAttribArray(0)
   gl.uniform1i(gl.getUniformLocation(program, "w"), 0)
   gl.uniform1i(gl.getUniformLocation(program, "x"), 1)
-  var out = texture(2, float, gl.FLOAT, 2048, PREFILL_BATCH_SIZE)
+  var out = texture(2, float, gl.FLOAT, 1728, PREFILL_BATCH_SIZE)
   gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer())
   gl.framebufferTexture2D(
     gl.FRAMEBUFFER,
@@ -2258,36 +2261,44 @@ function createGpu() {
     out,
     0
   )
-  texture(1, float, gl.FLOAT, 2048, PREFILL_BATCH_SIZE)
-  texture(0, gl.RGBA, gl.UNSIGNED_BYTE, 2048, 1024)
+  texture(1, float, gl.FLOAT, 544, 4 * PREFILL_BATCH_SIZE)
+  texture(0, gl.RGBA, gl.UNSIGNED_BYTE, 1840, 1152)
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
     return
   }
   gpu = {
     gl: gl,
     n: gl.getUniformLocation(program, "n"),
+    f: gl.getUniformLocation(program, "f"),
     // Input and results, used at different moments
-    buf: new Float32Array(2048 * 4 * PREFILL_BATCH_SIZE)
+    buf: new Float32Array(544 * 16 * PREFILL_BATCH_SIZE)
   }
 }
 
+// One input by one or more matrices (qws) of the same columns. Rows over 544
+// words are folded in 2 or 4 lines of the texture and their parts are added here.
 // Returns false when it cannot be used: the JavaScript kernels do the work
-function matmulQ8_0Gpu(outs, xs, qw, count) {
-  if (gpu === null) {
+function matmulQ8_0Gpu(outs, xs, qws, count) {
+  var rowSize = qws[0].rowSize
+  var fold = rowSize > 4352 ? 4 : rowSize > 2176 ? 2 : 1
+  var words = rowSize / fold / 4
+  var ok = !weights.hasKQuant && count >= 8 && words <= 544 && words % 17 === 0
+  for (var m = 0; m < qws.length; m = m + 1) {
+    ok = ok && qws[m].k.kind === 1 && (qws[m].rows & 3) === 0
+  }
+  if (ok && gpu === null) {
     createGpu()
   }
-  var rows = qw.rows
-  var words = qw.rowSize >> 2
-  if (!gpu || (rows & 3) !== 0 || words > 2048) {
+  if (!ok || !gpu) {
     return false
   }
   var gl = gpu.gl
   var buf = gpu.buf
   // Inputs at the place of their weights: 2 bytes of scale, 32 weights, ...
   for (var b = 0; b < count; b = b + 1) {
-    var o = b * words * 4
+    var o = b * rowSize
     var x = xs[b]
-    for (var j = 0; j < qw.cols; j = j + 32) {
+    for (var j = 0; j < qws[0].cols; j = j + 32) {
       buf[o] = 0
       buf[o + 1] = 0
       for (var k = 0; k < 32; k = k + 1) {
@@ -2297,36 +2308,62 @@ function matmulQ8_0Gpu(outs, xs, qw, count) {
     }
   }
   gl.activeTexture(gl.TEXTURE1)
-  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, words, count, gl.RGBA, gl.FLOAT, buf)
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, words, count * fold, gl.RGBA, gl.FLOAT, buf)
   gl.activeTexture(gl.TEXTURE0)
   gl.uniform1i(gpu.n, words)
-  // Rows in strips of 1024, side by side in the texture
-  var step = Math.min(8, Math.floor(2048 / words)) * 1024
-  for (var i = 0; i < rows; i = i + step) {
-    var n = Math.min(step, rows - i)
-    for (var r = 0; r < n; r = r + 1024) {
-      var h = Math.min(1024, n - r)
+  gl.uniform1i(gpu.f, fold)
+  // Strips of 1152 lines, side by side in the texture; strips: [outs, row, rows]
+  var slots = Math.min(6, Math.floor(1840 / words))
+  var step = 1152 / fold
+  var strips = []
+  for (var m = 0; m < qws.length; m = m + 1) {
+    var qw = qws[m]
+    for (var i = 0; i < qw.rows; i = i + step) {
+      var h = Math.min(step, qw.rows - i)
       gl.texSubImage2D(
         gl.TEXTURE_2D,
         0,
-        (r >> 10) * words,
+        strips.length * words,
         0,
         words,
-        h,
+        h * fold,
         gl.RGBA,
         gl.UNSIGNED_BYTE,
-        new Uint8Array(ggufData, qw.dataOffset + (i + r) * qw.rowSize, h * qw.rowSize)
+        new Uint8Array(ggufData, qw.dataOffset + i * rowSize, h * rowSize)
       )
-    }
-    gl.viewport(0, 0, n >> 2, count)
-    gl.drawArrays(gl.TRIANGLES, 0, 3)
-    gl.readPixels(0, 0, n >> 2, count, gl.RGBA, gl.FLOAT, buf)
-    if (gl.isContextLost()) {
-      gpu = false
-      return false
-    }
-    for (var b = 0; b < count; b = b + 1) {
-      outs[b].set(buf.subarray(b * n, (b + 1) * n), i)
+      gl.flush()
+      strips.push([outs[m], i, h])
+      if (strips.length < slots && (i + h < qw.rows || m < qws.length - 1)) {
+        continue
+      }
+      var width = (strips.length - 1) * 288 + ((h * fold) >> 2)
+      gl.viewport(0, 0, width, count)
+      gl.drawArrays(gl.TRIANGLES, 0, 3)
+      gl.readPixels(0, 0, width, count, gl.RGBA, gl.FLOAT, buf)
+      if (gl.isContextLost()) {
+        gpu = false
+        return false
+      }
+      for (var t = 0; t < strips.length; t = t + 1) {
+        var strip = strips[t]
+        for (var b = 0; b < count; b = b + 1) {
+          var out = strip[0][b]
+          var o = (b * width + t * 288) * 4
+          if (fold === 1) {
+            out.set(buf.subarray(o, o + strip[2]), strip[1])
+            continue
+          }
+          for (var r = 0; r < strip[2]; r = r + 1) {
+            var at = o + (r >> 2) * 4 * fold + (r & 3)
+            var sum = buf[at]
+            for (var k = 1; k < fold; k = k + 1) {
+              sum = sum + buf[at + 4 * k]
+            }
+            out[strip[1] + r] = sum
+          }
+        }
+      }
+      strips = []
     }
   }
   return true
@@ -4701,18 +4738,20 @@ function transformerPrefill(allTokens, startPos, n) {
     // QKV matmuls; the first float tile (odd kind) fills the staging
     var tq = !kvOnly && (lw.wq.k.kind & 1) !== 0
     var tk = (lw.wk.k.kind & 1) !== 0
-    if (!kvOnly) {
-      matmulQuantizedBatch(bQ, bXb, lw.wq, n, stC, tq)
+    if (kvOnly || !matmulQ8_0Gpu([bQ, bK, bV], bXb, [lw.wq, lw.wk, lw.wv], n)) {
+      if (!kvOnly) {
+        matmulQuantizedBatch(bQ, bXb, lw.wq, n, stC, tq)
+      }
+      matmulQuantizedBatch(bK, bXb, lw.wk, n, stC, tk && !tq)
+      matmulQuantizedBatch(
+        bV,
+        bXb,
+        lw.wv,
+        n,
+        stC,
+        (lw.wv.k.kind & 1) !== 0 && !tq && !tk
+      )
     }
-    matmulQuantizedBatch(bK, bXb, lw.wk, n, stC, tk && !tq)
-    matmulQuantizedBatch(
-      bV,
-      bXb,
-      lw.wv,
-      n,
-      stC,
-      (lw.wv.k.kind & 1) !== 0 && !tq && !tk
-    )
 
     // QK norms, RoPE, KV cache write, attention of every token
     var loff = l * s.kvCacheLayerSize
@@ -4840,8 +4879,10 @@ function transformerPrefill(allTokens, startPos, n) {
       rmsnorm(bXb[b], bX[b], 0, lw.rmsFfnWeight, dim, normEps, invDim)
     }
     var t1 = (lw.w1.k.kind & 1) !== 0
-    matmulQuantizedBatch(bHb, bXb, lw.w1, n, stB, t1)
-    matmulQuantizedBatch(bHb2, bXb, lw.w3, n, stB, (lw.w3.k.kind & 1) !== 0 && !t1)
+    if (!matmulQ8_0Gpu([bHb, bHb2], bXb, [lw.w1, lw.w3], n)) {
+      matmulQuantizedBatch(bHb, bXb, lw.w1, n, stB, t1)
+      matmulQuantizedBatch(bHb2, bXb, lw.w3, n, stB, (lw.w3.k.kind & 1) !== 0 && !t1)
+    }
     for (var b = 0; b < n; b = b + 1) {
       if (isGemma) {
         geluGate(bHb[b], bHb2[b], hiddenDim)
@@ -5769,6 +5810,9 @@ function generate(chatHistory) {
   }
   state.kvCount = pos
   token = promptTokens[pos]
+
+  // Room for the whole prompt at once, not doubling batch by batch
+  ensureKvCapacity(state, numPromptTokens)
 
   // Batched prefill: process all prompt tokens except the last in batches
   if (numPromptTokens > 1) {
