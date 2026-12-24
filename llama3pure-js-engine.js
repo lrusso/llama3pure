@@ -170,12 +170,16 @@ var idleBytes = 0
 // Four Float64 rows of dequantized weights (prefill kernel)
 var matmulDeqRows = null
 
-var temperature = 0.9
-var topP = 0.9
-var topK = 40
-var systemPrompt = "You are a helpful assistant."
-var maxTokens = -1
-var contextSize = 0
+// Options of the load (llama3pure)
+var temperature
+var topP
+var topK
+var systemPrompt
+var maxTokens
+var contextSize
+// Reply cut because the browser took the WebGL context away: it goes on when the
+// model is loaded again
+var unfinished = null
 
 // ----------------------------------------------------------------------------
 // DataView helpers
@@ -1678,8 +1682,8 @@ function createRunState(p, onGpu) {
     // SWA pattern for per-layer RoPE frequency selection
     swaPattern: p.swaPattern,
     // Pre-allocated buffers for top-k sampling
-    topKIndices: new Int32Array(topK),
-    topKValues: new Float32Array(topK),
+    topKIndices: new Int32Array(Math.min(topK, p.vocabSize)),
+    topKValues: new Float32Array(Math.min(topK, p.vocabSize)),
     // Batch buffers of the prefill (ensureBatchBuffers / freeBatchBuffers)
     batchX: null,
     batchXb: null,
@@ -3134,6 +3138,9 @@ function gpuFramebuffer(textures) {
     gl.drawBuffers(points)
   }
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    for (i = 0; i < textures.length; i = i + 1) {
+      gl.deleteTexture(textures[i])
+    }
     throw new Error("WebGL: framebuffer not supported")
   }
   return fb
@@ -4603,13 +4610,32 @@ function gpuCopyCache(old, next) {
   }
 }
 
-// Room for `needed` positions in the KV cache (half floats), keeping what it has.
-// It also sets gpu.batch, the most tokens of a gpuForward()
+// Room for `needed` positions in the KV cache. Without memory for it, the cache is
+// left empty, so the next prompt starts from nothing
 function gpuEnsureCapacity(needed) {
-  var s = state
   if (needed <= gpu.capacity) {
     return
   }
+  try {
+    gpuGrowCache(needed)
+  } catch (err) {
+    if (gpu.keys !== null) {
+      gpuDeleteTarget(gpu.keys)
+      gpuDeleteTarget(gpu.scores)
+    }
+    gpu.keys = null
+    gpu.scores = null
+    gpu.capacity = 0
+    state.kvCount = 0
+    state.kvTokens = new Int32Array(0)
+    throw err
+  }
+}
+
+// The cache (half floats) with room for `needed` positions, keeping what it has. It
+// also sets gpu.batch, the most tokens of a gpuForward()
+function gpuGrowCache(needed) {
+  var s = state
   var gl = gpu.gl
   // Short steps, to not reserve what a chat may never use. Texels hold 4
   // positions of scores: whole groups of 4
@@ -4880,6 +4906,9 @@ function gpuForward(tokens, first, start, n, wantLogits) {
 
   if (wantLogits) {
     ensureLogits(s)
+    // When the GPU process dies, readPixels writes nothing, and the browser may not
+    // say that the context is lost until this message ends
+    s.logits[0] = NaN
     // Every piece draws its own lines of logits
     var lines = gpu.pieceRows / 4 / GPU_LOGITS_WIDTH
     for (var i = 0; i < gpu.classifier.length; i = i + 1) {
@@ -4907,7 +4936,8 @@ function gpuForward(tokens, first, start, n, wantLogits) {
   } else {
     gpuWait()
   }
-  if (gl.isContextLost()) {
+  if (gl.isContextLost() || (wantLogits && s.logits[0] !== s.logits[0])) {
+    gpuRelease()
     throw new Error("WebGL: the graphics context was lost")
   }
   s.kvCount = start + n
@@ -4916,13 +4946,18 @@ function gpuForward(tokens, first, start, n, wantLogits) {
 // ----------------------------------------------------------------------------
 // Generation
 
-function generate(chatHistory) {
-  // A state without buffers for JavaScript needs its WebGL context: when the browser
-  // took it away, the model is loaded again (gpu is null if that failed before)
-  if (
+// A state without buffers for JavaScript needs its WebGL context, and the browser can
+// take it away (gpu is null if that was already seen)
+function isModelLost() {
+  return (
     state === null ||
     (state.x === null && (gpu === null || gpu.gl.isContextLost()))
-  ) {
+  )
+}
+
+function generate(chatHistory) {
+  // The model is loaded again when its WebGL context was lost
+  if (isModelLost()) {
     if (source === null) {
       throw new Error("WebGL: the graphics context was lost")
     }
@@ -4959,15 +4994,22 @@ function generate(chatHistory) {
   vocabHashNext = null
 
   var pos = 0
-  var output = ""
   var numPromptTokens = promptTokens.length
-  var pendingNewlines = ""
-
-  // Token stream for repeat detection (avoids string search on growing output)
-  var generatedTokens = []
-
-  // Streaming UTF-8 decoder (a character can be cut in several tokens)
-  var streamDecoder = createStreamingUTF8Decoder()
+  // The reply: its tokens (also for the repeat detection), its text, the newlines not
+  // sent yet and the UTF-8 decoder (a character can be cut in several tokens). A reply
+  // that was cut goes on after its tokens
+  var reply = unfinished
+  if (reply === null) {
+    reply = {
+      tokens: [],
+      output: "",
+      newlines: "",
+      decoder: createStreamingUTF8Decoder(),
+      isRetried: false,
+    }
+    unfinished = reply
+  }
+  var generatedTokens = reply.tokens
 
   var effectiveMaxTokens = maxTokens
   if (effectiveMaxTokens <= 0 || effectiveMaxTokens > config.seqLen) {
@@ -4978,6 +5020,7 @@ function generate(chatHistory) {
   // is computed and the reply is null, with both token counts for the caller
   if (numPromptTokens >= effectiveMaxTokens) {
     genScratch = null
+    unfinished = null
     postMessage({
       type: "complete",
       output: null,
@@ -4986,6 +5029,9 @@ function generate(chatHistory) {
     })
     return null
   }
+
+  promptTokens = promptTokens.concat(generatedTokens)
+  numPromptTokens = promptTokens.length
 
   // Reuse the KV cache of the previous call: positions whose tokens match the
   // start of this prompt stay (the last prompt token always runs again)
@@ -5049,16 +5095,16 @@ function generate(chatHistory) {
       continue
     }
 
-    var decoded = streamDecoder.decode(tokenToBytes(token), true)
+    var decoded = reply.decoder.decode(tokenToBytes(token), true)
 
     // Buffer newlines - only output if followed by non-end token
     if (decoded === "\n") {
-      pendingNewlines = pendingNewlines + decoded
+      reply.newlines = reply.newlines + decoded
     } else {
       if (decoded.length > 0) {
-        decoded = pendingNewlines + decoded
-        pendingNewlines = ""
-        output = output + decoded
+        decoded = reply.newlines + decoded
+        reply.newlines = ""
+        reply.output = reply.output + decoded
         postMessage({ type: "token", token: decoded })
       }
 
@@ -5078,9 +5124,9 @@ function generate(chatHistory) {
   }
 
   // Flush any remaining bytes in the decoder
-  var remaining = streamDecoder.decode()
+  var remaining = reply.decoder.decode()
   if (remaining.length > 0) {
-    output = output + remaining
+    reply.output = reply.output + remaining
     postMessage({ type: "token", token: remaining })
   }
 
@@ -5090,9 +5136,10 @@ function generate(chatHistory) {
   }
   genScratch = null
 
-  postMessage({ type: "complete", output: output })
+  unfinished = null
+  postMessage({ type: "complete", output: reply.output })
 
-  return output
+  return reply.output
 }
 
 // ----------------------------------------------------------------------------
@@ -5112,37 +5159,36 @@ function postMessage(message) {
 // A reply that fails is ended anyway, so the chat doesn't wait for it forever: a
 // space (in case it failed before sending any text) and then the end of the reply
 function failReply() {
+  unfinished = null
   postMessage({ type: "token", token: " " })
   postMessage({ type: "complete", output: " " })
+}
+
+function option(value, byDefault) {
+  return value === undefined ? byDefault : value
 }
 
 function llama3pure(data) {
   try {
     switch (data.type) {
       case "load":
-        if (data.maxTokens !== undefined) {
-          maxTokens = data.maxTokens
-        }
-        if (data.contextSize !== undefined) {
-          contextSize = data.contextSize
-        }
-        if (data.systemPrompt !== undefined) {
-          systemPrompt = data.systemPrompt
-        }
-        if (data.temperature !== undefined) {
-          temperature = data.temperature
-        }
-        if (data.topP !== undefined) {
-          topP = data.topP
-        }
-        if (data.topK > 0) {
-          topK = data.topK
+        // An option that is not given gets its default, not the one of the model
+        // loaded before
+        maxTokens = option(data.maxTokens, -1)
+        contextSize = option(data.contextSize, 0)
+        systemPrompt = option(data.systemPrompt, "You are a helpful assistant.")
+        temperature = option(data.temperature, 0.9)
+        topP = option(data.topP, 0.9)
+        topK = Math.floor(data.topK)
+        if (!(topK > 0)) {
+          topK = 40
         }
         if (typeof data.cbRender === "function") {
           cbRender = data.cbRender
         }
         if (data.model instanceof ArrayBuffer || data.file || data.isRemote) {
           // It answers "loaded" or "error"
+          unfinished = null
           openSource(data)
           loadSource(null)
         } else {
@@ -5169,7 +5215,20 @@ function llama3pure(data) {
     console.log(err)
 
     if (data.type === "generate") {
-      failReply()
+      // The WebGL context was lost: once per reply, the model is loaded again and the
+      // reply goes on
+      if (
+        source !== null &&
+        unfinished !== null &&
+        !unfinished.isRetried &&
+        isModelLost()
+      ) {
+        unfinished.isRetried = true
+        genScratch = null
+        loadSource(data.chatHistory)
+      } else {
+        failReply()
+      }
     }
   }
 }

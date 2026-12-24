@@ -3399,8 +3399,8 @@ int argmax(float* v, int n) {
 // Gemma3 special token defaults
 #define GEMMA3_BOS_TOKEN 2           // <bos>
 #define GEMMA3_EOS_TOKEN 1           // <eos>
-#define GEMMA3_START_TURN 106        // <start_of_turn>
-#define GEMMA3_END_TURN 107          // <end_of_turn>
+#define GEMMA3_START_TURN 105        // <start_of_turn>
+#define GEMMA3_END_TURN 106          // <end_of_turn>
 
 // Helper to find a special token in vocabulary by its string representation:
 // a linear scan of the token strings (a handful of lookups per run).
@@ -3539,6 +3539,8 @@ int parse_chat_history(const char* json, ChatMessage** messages, int* count) {
     int n = 0;
 
     const char* p = json;
+    // Some editors write a byte order mark at the start
+    if (strncmp(p, "\xef\xbb\xbf", 3) == 0) p += 3;
     while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
     if (*p != '[') { free_chat_history(msgs, n); return 0; }
     p++;
@@ -3603,6 +3605,8 @@ int parse_chat_history(const char* json, ChatMessage** messages, int* count) {
             if (content) free(content);
         }
     }
+    // A cut file
+    if (*p != ']') { free_chat_history(msgs, n); return 0; }
 
     *messages = msgs;
     *count = n;
