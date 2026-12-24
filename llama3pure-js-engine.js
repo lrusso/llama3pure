@@ -5275,40 +5275,6 @@ function textToTiktoken(text) {
   return parts.join("")
 }
 
-function textToSentencePiece(text) {
-  var parts = []
-  var needPrefix = true // Add \u2581 before first alphanumeric char
-
-  for (var i = 0; i < text.length; i = i + 1) {
-    var c = text.charAt(i)
-    var code = text.charCodeAt(i)
-
-    if (c === " ") {
-      // Space -> \u2581 (U+2581)
-      parts.push("\u2581")
-      needPrefix = false // \u2581 already added for the space
-    } else if (c === "\n" || c === "\t" || c === "\r") {
-      // Control characters are kept as-is
-      parts.push(c)
-      needPrefix = true // Next word needs prefix
-    } else {
-      // Regular character - add prefix if this is start of a word
-      if (
-        needPrefix &&
-        ((code >= 65 && code <= 90) ||
-          (code >= 97 && code <= 122) ||
-          (code >= 48 && code <= 57))
-      ) {
-        parts.push("\u2581")
-      }
-      parts.push(c)
-      needPrefix = false
-    }
-  }
-
-  return parts.join("")
-}
-
 // Streaming UTF-8 decoder for Llama tokens (created per inference run)
 
 // Build tiktoken unicode-to-byte mapping (inverse of bytes_to_unicode)
@@ -5437,77 +5403,136 @@ function decodeToken(token) {
   return decodeUTF8(bytes)
 }
 
-// Longest token that is a prefix of bytes[pos .. pos + limit), or -1
-function vocabLongestMatch(bytes, pos, limit) {
-  var head = vocabHashHead
-  var next = vocabHashNext
-  var mask = head.length - 1
+// Text is split in words before the tokens are searched. Letters and digits of the
+// Llama rule: ES5 has no \p{L} and \p{N}, these are the ranges of the main scripts
+var TOKEN_LETTER =
+  "A-Za-z\\u00aa\\u00b5\\u00ba\\u00c0-\\u00d6\\u00d8-\\u00f6" +
+  "\\u00f8-\\u02c1\\u0370-\\u0373\\u0376-\\u037d\\u0386" +
+  "\\u0388-\\u0481\\u048a-\\u0559\\u0560-\\u0588\\u05d0-\\u05ea" +
+  "\\u0620-\\u064a\\u0671-\\u06d3\\u0904-\\u0939\\u0e01-\\u0e30" +
+  "\\u10a0-\\u10fa\\u1100-\\u1248\\u1780-\\u17b3\\u1e00-\\u1fbc" +
+  "\\u3041-\\u3096\\u30a1-\\u30fa\\u3400-\\u4dbf\\u4e00-\\u9fff" +
+  "\\uac00-\\ud7a3"
+var TOKEN_DIGIT = "0-9\\u00b2\\u00b3\\u00b9\\u00bc-\\u00be"
+var LLAMA_WORDS = new RegExp(
+  "'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL])|(?:[\\ud800-\\udbff][\\udc00-\\udfff]|[^\\r\\n" +
+    TOKEN_LETTER +
+    TOKEN_DIGIT +
+    "])?[" +
+    TOKEN_LETTER +
+    "]+|[" +
+    TOKEN_DIGIT +
+    "]{1,3}| ?[^\\s" +
+    TOKEN_LETTER +
+    TOKEN_DIGIT +
+    "]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
+  "g"
+)
+// Gemma: runs of newlines, tabs or spaces and these tags are tokens by themselves
+var GEMMA_WHOLE =
+  "\\n{1,31}|\\t{1,31}| {2,31}|<\\/?(?:table|caption|thead|tbody|tfoot|tr|th|td|" +
+  "h[1-6]|blockquote|strong|em|b|i|u|s|sub|sup|code|a|html|body|img|span|bbox|ul|" +
+  "li|div|iframe|footer)>"
+var GEMMA_WORDS = new RegExp(
+  "(" + GEMMA_WHOLE + ")| ?(?:(?!" + GEMMA_WHOLE + ")[^ ])+| ",
+  "g"
+)
+
+// Token whose bytes are bytes[pos .. end), or -1
+function vocabFind(bytes, pos, end) {
   var lengths = tokenizer.vocabLengths
-  var sparseCum = tokenizer.vocabSparseCum
-  var u8 = ggufUint8
-  var best = -1
+  var len = end - pos
   var h = 0
-  for (var n = 1; n <= limit; n = n + 1) {
-    h = ((h << 5) - h + bytes[pos + n - 1]) | 0
-    var id = head[h & mask]
-    while (id !== -1) {
-      if (lengths[id] === n) {
-        // Offset of token id (vocabOffsetOf)
-        var off = sparseCum[id >> 8]
-        for (var j = id & ~255; j < id; j = j + 1) {
-          off = off + lengths[j] + 8
-        }
-        var k = 0
-        while (k < n && u8[off + k] === bytes[pos + k]) {
-          k = k + 1
-        }
-        if (k === n) {
-          best = id
-          break
-        }
+  for (var i = pos; i < end; i = i + 1) {
+    h = ((h << 5) - h + bytes[i]) | 0
+  }
+  var id = vocabHashHead[h & (vocabHashHead.length - 1)]
+  while (id !== -1) {
+    if (lengths[id] === len) {
+      var off = vocabOffsetOf(id)
+      var k = 0
+      while (k < len && ggufUint8[off + k] === bytes[pos + k]) {
+        k = k + 1
       }
-      id = next[id]
+      if (k === len) {
+        return id
+      }
+    }
+    id = vocabHashNext[id]
+  }
+  return -1
+}
+
+// Tokens of a word: starts with one symbol per character and joins the pair of
+// neighbours whose token has the lowest id (both vocabularies are in the order of
+// their merges) until no pair is a token
+function encodeWord(bytes, tokens) {
+  // Start of every symbol, and the token of symbols i and i + 1
+  var starts = []
+  var pairs = []
+  for (var i = 0; i < bytes.length; i = i + 1) {
+    if ((bytes[i] & 0xc0) !== 0x80) {
+      starts.push(i)
     }
   }
-  return best
+  starts.push(bytes.length)
+  for (var i = 0; i + 2 < starts.length; i = i + 1) {
+    pairs.push(vocabFind(bytes, starts[i], starts[i + 2]))
+  }
+  while (true) {
+    var best = -1
+    for (var i = 0; i < pairs.length; i = i + 1) {
+      if (pairs[i] !== -1 && (best === -1 || pairs[i] < pairs[best])) {
+        best = i
+      }
+    }
+    if (best === -1) {
+      break
+    }
+    starts.splice(best + 1, 1)
+    pairs.splice(best, 1)
+    if (best > 0) {
+      pairs[best - 1] = vocabFind(bytes, starts[best - 1], starts[best + 1])
+    }
+    if (best < pairs.length) {
+      pairs[best] = vocabFind(bytes, starts[best], starts[best + 2])
+    }
+  }
+  for (var i = 0; i + 1 < starts.length; i = i + 1) {
+    var id = vocabFind(bytes, starts[i], starts[i + 1])
+    if (id !== -1) {
+      tokens.push(id)
+    } else {
+      // Character out of the Gemma vocabulary: one <0xNN> token per byte
+      var byteToken = findSpecialToken("<0x00>")
+      for (var k = starts[i]; k < starts[i + 1] && byteToken !== -1; k = k + 1) {
+        tokens.push(byteToken + bytes[k])
+      }
+    }
+  }
 }
 
 function bpeEncode(text) {
   buildVocabHash()
-
-  // Convert text based on tokenizer type
-  var encodedText
-  if (config.isGemma) {
-    encodedText = textToSentencePiece(text)
-  } else {
-    encodedText = textToTiktoken(text)
-  }
-
   var tokens = []
-
-  // Convert encodedText to UTF-8 bytes - the vocabulary is matched by bytes.
-  var bytes = encodeStringToUTF8(encodedText)
-  var byteLen = bytes.length
-  var pos = 0
-
-  var maxLen = tokenizer.vocabMaxLen
-  var lengths = tokenizer.vocabLengths
-
-  while (pos < byteLen) {
-    var limit = byteLen - pos
-    if (limit > maxLen) {
-      limit = maxLen
-    }
-    var bestId = vocabLongestMatch(bytes, pos, limit)
-    if (bestId !== -1) {
-      tokens.push(bestId)
-      pos = pos + lengths[bestId]
+  var isGemma = config.isGemma
+  var regExp = isGemma ? GEMMA_WORDS : LLAMA_WORDS
+  regExp.lastIndex = 0
+  var match = regExp.exec(text)
+  while (match !== null) {
+    var word = match[0]
+    // Single spaces are \u2581 in the Gemma vocabulary
+    var bytes = encodeStringToUTF8(
+      !isGemma ? textToTiktoken(word) : match[1] ? word : word.replace(/ /g, "\u2581")
+    )
+    var whole = !isGemma || match[1] ? vocabFind(bytes, 0, bytes.length) : -1
+    if (whole !== -1) {
+      tokens.push(whole)
     } else {
-      // No prefix match - skip this byte
-      pos = pos + 1
+      encodeWord(bytes, tokens)
     }
+    match = regExp.exec(text)
   }
-
   return tokens
 }
 

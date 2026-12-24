@@ -14,6 +14,7 @@ Supports GGUF file format with various quantization types.
     #define _CRT_SECURE_NO_WARNINGS
 #endif
 
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -5001,7 +5002,6 @@ typedef struct {
     char* vocab_data;          // token strings back to back, each NUL-terminated
     uint32_t* vocab_offsets;   // (vocab_size + 1) start of every token in vocab_data
     int vocab_size;
-    unsigned int max_token_length;  // bytes of the longest token
     int bos_token;
     int eos_token;
     // Special tokens
@@ -5216,103 +5216,124 @@ static int write_utf8(char* out, int codepoint) {
     }
 }
 
-// Convert text to tiktoken format using OpenAI's bytes_to_unicode mapping
-// Each byte in the input is mapped to a unicode codepoint, then encoded as UTF-8
-// Returns a newly allocated string
-char* text_to_tiktoken(const char* text) {
-    if (!text) return NULL;
+// Ranges of the letters in the Llama rule: \p{L} for the main scripts, the same
+// ranges as the JavaScript engine
+static const uint16_t token_letters[][2] = {
+    {0x0041, 0x005a}, {0x0061, 0x007a}, {0x00aa, 0x00aa}, {0x00b5, 0x00b5}, {0x00ba, 0x00ba},
+    {0x00c0, 0x00d6}, {0x00d8, 0x00f6}, {0x00f8, 0x02c1}, {0x0370, 0x0373}, {0x0376, 0x037d},
+    {0x0386, 0x0386}, {0x0388, 0x0481}, {0x048a, 0x0559}, {0x0560, 0x0588}, {0x05d0, 0x05ea},
+    {0x0620, 0x064a}, {0x0671, 0x06d3}, {0x0904, 0x0939}, {0x0e01, 0x0e30}, {0x10a0, 0x10fa},
+    {0x1100, 0x1248}, {0x1780, 0x17b3}, {0x1e00, 0x1fbc}, {0x3041, 0x3096}, {0x30a1, 0x30fa},
+    {0x3400, 0x4dbf}, {0x4e00, 0x9fff}, {0xac00, 0xd7a3},
+};
 
-    init_tiktoken_encode_map();
+enum { CHAR_END, CHAR_OTHER, CHAR_LETTER, CHAR_DIGIT, CHAR_SPACE };
 
-    size_t len = strlen(text);
-    // Each input byte could become up to 3 UTF-8 bytes (for codepoints 256-511)
-    char* result = malloc(len * 3 + 1);
-    if (!result) return NULL;
-
-    int out_idx = 0;
-    for (size_t i = 0; i < len; i++) {
-        unsigned char byte = (unsigned char)text[i];
-        int codepoint = tiktoken_byte_to_unicode[byte];
-        out_idx += write_utf8(result + out_idx, codepoint);
+// Kind of the UTF-8 character at s, and its length in bytes
+static int char_kind(const unsigned char* s, int* len) {
+    uint32_t c = s[0];
+    int n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+    if (n > 1) c &= 0x7f >> n;
+    for (int k = 1; k < n; k++) {
+        if ((s[k] & 0xc0) != 0x80) { n = k; break; }
+        c = (c << 6) | (s[k] & 0x3f);
     }
-    result[out_idx] = '\0';
-    return result;
+    *len = n;
+    if (c == 0) return CHAR_END;
+    if ((c >= '0' && c <= '9') || c == 0xb2 || c == 0xb3 || c == 0xb9 || (c >= 0xbc && c <= 0xbe)) return CHAR_DIGIT;
+    if (c == ' ' || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
+        c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff) return CHAR_SPACE;
+    for (size_t i = 0; i < sizeof(token_letters) / sizeof(token_letters[0]); i++) {
+        if (c >= token_letters[i][0] && c <= token_letters[i][1]) return CHAR_LETTER;
+    }
+    return CHAR_OTHER;
 }
 
-// Convert text to SentencePiece format (space -> ▁)
-// For SentencePiece, spaces are converted to ▁ (U+2581)
-// Word-initial ▁ is added before the first non-space character if it's alphanumeric
-// Returns a newly allocated string
-char* text_to_sentencepiece(const char* text) {
-    if (!text) return NULL;
+// Bytes of the run of characters of one kind at s (up to max characters)
+static size_t char_run(const unsigned char* s, int kind, int max) {
+    size_t n = 0;
+    int len;
+    while (max-- > 0 && char_kind(s + n, &len) == kind) n += len;
+    return n;
+}
 
-    size_t len = strlen(text);
-    // Each space becomes 3 bytes (▁), plus potential prefix
-    char* result = malloc(len * 4 + 4);
-    if (!result) return NULL;
+// Bytes of the first word of s with the rule of Llama 3: contractions, letters
+// with one character before them, up to 3 digits, symbols, spaces
+static size_t llama_word(const unsigned char* s) {
+    int len;
+    int kind = char_kind(s, &len);
+    if (s[0] == '\'' && s[1]) {
+        int a = s[1] | 32, b = s[2] | 32;
+        if (a == 's' || a == 't' || a == 'm' || a == 'd') return 2;
+        if ((a == 'r' && b == 'e') || (a == 'v' && b == 'e') || (a == 'l' && b == 'l')) return 3;
+    }
+    if (kind == CHAR_DIGIT) return char_run(s, CHAR_DIGIT, 3);
+    size_t start = kind == CHAR_LETTER || s[0] == '\r' || s[0] == '\n' ? 0 : len;
+    size_t n = char_run(s + start, CHAR_LETTER, INT_MAX);
+    if (n > 0) return start + n;
+    start = s[0] == ' ';
+    n = char_run(s + start, CHAR_OTHER, INT_MAX);
+    if (n > 0) {
+        n += start;
+        while (s[n] == '\r' || s[n] == '\n') n++;
+        return n;
+    }
+    // Spaces: up to the last newline, else all but the one before the next word
+    n = char_run(s, CHAR_SPACE, INT_MAX);
+    for (size_t k = n; k > 0; k--) {
+        if (s[k - 1] == '\r' || s[k - 1] == '\n') return k;
+    }
+    if (s[n] && n > (size_t)len) {
+        do n--; while ((s[n] & 0xc0) == 0x80);
+    }
+    return n;
+}
 
-    int out_idx = 0;
-    int need_prefix = 1;  // Add ▁ before first alphanumeric char
-
-    for (size_t i = 0; i < len; i++) {
-        unsigned char c = (unsigned char)text[i];
-        if (c == ' ') {
-            // Space -> ▁ (U+2581) = 0xE2 0x96 0x81
-            result[out_idx++] = 0xE2;
-            result[out_idx++] = 0x96;
-            result[out_idx++] = 0x81;
-            need_prefix = 0;  // ▁ already added for the space
-        } else if (c == '\n' || c == '\t' || c == '\r') {
-            // Control characters are kept as-is, no prefix needed after them
-            result[out_idx++] = c;
-            need_prefix = 1;  // Next word needs prefix
-        } else {
-            // Regular character - add prefix if this is start of a word
-            if (need_prefix && ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9'))) {
-                result[out_idx++] = 0xE2;  // U+2581 = ▁
-                result[out_idx++] = 0x96;
-                result[out_idx++] = 0x81;
-            }
-            result[out_idx++] = c;
-            need_prefix = 0;
+// Bytes of the Gemma token at s that is never split, or 0: a run of newlines,
+// tabs or spaces, or one of these tags
+static size_t gemma_whole(const unsigned char* s) {
+    static const char* tags[] = {
+        "table", "caption", "thead", "tbody", "tfoot", "tr", "th", "td", "h1", "h2", "h3", "h4", "h5", "h6",
+        "blockquote", "strong", "em", "b", "i", "u", "s", "sub", "sup", "code", "a", "html", "body", "img",
+        "span", "bbox", "ul", "li", "div", "iframe", "footer"
+    };
+    if (s[0] == '\n' || s[0] == '\t' || (s[0] == ' ' && s[1] == ' ')) {
+        size_t n = 1;
+        while (n < 31 && s[n] == s[0]) n++;
+        return n;
+    }
+    if (s[0] == '<') {
+        size_t start = s[1] == '/' ? 2 : 1;
+        for (size_t i = 0; i < sizeof(tags) / sizeof(tags[0]); i++) {
+            size_t len = strlen(tags[i]);
+            if (strncmp((const char*)s + start, tags[i], len) == 0 && s[start + len] == '>') return start + len + 1;
         }
     }
-    result[out_idx] = '\0';
-    return result;
+    return 0;
 }
 
 // Tokenizer lookup: chained hash table over the bytes of every non-empty token
 // (head[hash & mask] = highest id of the chain, next[id] = the next lower one,
-// -1 ends it) plus one bit per hashed token prefix, which tells when no token
-// can extend the bytes matched so far. Built in the scratch block on the first
-// bpe_encode() and dropped by free_vocab_hash() once the prompt is tokenized.
+// -1 ends it). Built in the scratch block on the first bpe_append() and dropped
+// by free_vocab_hash() once the prompt is tokenized.
 static int32_t* vocab_hash_head = NULL;
 static int32_t* vocab_hash_next = NULL;
-static uint8_t* vocab_prefix_bits = NULL;
 static uint32_t vocab_hash_mask = 0;
-static uint32_t vocab_prefix_shift = 0;
 
-// Bit of a prefix hash in vocab_prefix_bits
-#define VOCAB_PREFIX_BIT(h) (((h) * 2654435761u) >> vocab_prefix_shift)
-
-// Bytes of the lookup tables: a power-of-two bucket count with about 4 tokens
-// per chain and a power-of-two bit count with at least 2 bits per token byte
-static size_t vocab_hash_size(uint32_t* buckets_out, uint32_t* bits_log2_out) {
+// Bytes of the lookup table: a power-of-two bucket count with about 4 tokens per
+// chain
+static size_t vocab_hash_size(uint32_t* buckets_out) {
     uint32_t buckets = 256;
     while (buckets * 4 < (uint32_t)tokenizer.vocab_size) buckets <<= 1;
-    size_t total_bytes = tokenizer.vocab_offsets[tokenizer.vocab_size];
-    uint32_t bits_log2 = 16;
-    while (bits_log2 < 31 && ((size_t)1 << bits_log2) < total_bytes * 2) bits_log2++;
     if (buckets_out) *buckets_out = buckets;
-    if (bits_log2_out) *bits_log2_out = bits_log2;
-    return ((size_t)buckets + tokenizer.vocab_size) * sizeof(int32_t) + ((size_t)1 << (bits_log2 - 3));
+    return ((size_t)buckets + tokenizer.vocab_size) * sizeof(int32_t);
 }
 
 static void build_vocab_hash(void) {
     if (vocab_hash_head) return;
     int vocab_size = tokenizer.vocab_size;
-    uint32_t buckets, bits_log2;
-    size_t size = vocab_hash_size(&buckets, &bits_log2);
+    uint32_t buckets;
+    size_t size = vocab_hash_size(&buckets);
     if (!run_scratch || run_scratch_size < size) {
         fprintf(stderr, "Tokenizer lookup table does not fit the scratch block\n");
         exit(1);
@@ -5320,22 +5341,15 @@ static void build_vocab_hash(void) {
 
     int32_t* head = (int32_t*)run_scratch;
     int32_t* next = head + buckets;
-    uint8_t* bits = (uint8_t*)(next + vocab_size);
     uint32_t mask = buckets - 1;
-    vocab_prefix_shift = 32 - bits_log2;
     for (uint32_t b = 0; b < buckets; b++) head[b] = -1;
-    memset(bits, 0, (size_t)1 << (bits_log2 - 3));
 
     for (int i = 0; i < vocab_size; i++) {
         const unsigned char* s = (const unsigned char*)vocab_token(i);
         int len = vocab_token_len(i);
         if (len > 0) {
             uint32_t h = 0;
-            for (int k = 0; k < len; k++) {
-                h = h * 31 + s[k];
-                uint32_t bit = VOCAB_PREFIX_BIT(h);
-                bits[bit >> 3] |= (uint8_t)(1 << (bit & 7));
-            }
+            for (int k = 0; k < len; k++) h = h * 31 + s[k];
             next[i] = head[h & mask];
             head[h & mask] = i;
         }
@@ -5343,7 +5357,6 @@ static void build_vocab_hash(void) {
 
     vocab_hash_head = head;
     vocab_hash_next = next;
-    vocab_prefix_bits = bits;
     vocab_hash_mask = mask;
 }
 
@@ -5351,38 +5364,23 @@ static void build_vocab_hash(void) {
 static void free_vocab_hash(void) {
     vocab_hash_head = NULL;
     vocab_hash_next = NULL;
-    vocab_prefix_bits = NULL;
 }
 
-// Longest token whose bytes are a prefix of text[0 .. limit), or -1: the hash
-// of every prefix is looked up as it grows, the last hit wins, and the walk
-// stops at the first prefix that no token starts with.
-static int vocab_longest_match(const unsigned char* text, size_t limit, int* match_len) {
-    const int32_t* head = vocab_hash_head;
-    const int32_t* next = vocab_hash_next;
-    const uint8_t* bits = vocab_prefix_bits;
-    uint32_t mask = vocab_hash_mask;
-    int best = -1;
+// Token whose bytes are text[0 .. len), or -1
+static int vocab_find(const unsigned char* text, int len) {
     uint32_t h = 0;
-    for (size_t n = 1; n <= limit; n++) {
-        h = h * 31 + text[n - 1];
-        uint32_t bit = VOCAB_PREFIX_BIT(h);
-        if (!(bits[bit >> 3] & (1 << (bit & 7)))) break;
-        for (int32_t id = head[h & mask]; id != -1; id = next[id]) {
-            if ((size_t)vocab_token_len(id) == n && memcmp(vocab_token(id), text, n) == 0) {
-                best = id;
-                *match_len = (int)n;
-                break;
-            }
-        }
+    for (int k = 0; k < len; k++) h = h * 31 + text[k];
+    int32_t id = vocab_hash_head[h & vocab_hash_mask];
+    while (id != -1 && (vocab_token_len(id) != len || memcmp(vocab_token(id), text, (size_t)len) != 0)) {
+        id = vocab_hash_next[id];
     }
-    return best;
+    return id;
 }
 
-// Greedy longest-match tokenizer
-// This is simpler and works well with GGUF vocabularies that already contain merged tokens
 // Global flag for tokenizer type (0 = tiktoken/BPE, 1 = SentencePiece)
 int use_sentencepiece = 0;
+
+int find_special_token(const char* token_str);
 
 // Append a prompt token (only counted past tokenizer.prompt_capacity)
 static void push_token(int *tokens, int *n_tokens, int id) {
@@ -5390,43 +5388,84 @@ static void push_token(int *tokens, int *n_tokens, int id) {
     (*n_tokens)++;
 }
 
+// Tokens of a word: starts with one symbol per character and joins the pair of
+// neighbours whose token has the lowest id (both vocabularies are in the order of
+// their merges) until no pair is a token. starts, pairs: scratch of len + 1 each
+static void encode_word(const unsigned char* bytes, int len, int* starts, int* pairs, int* tokens, int* n_tokens) {
+    int n = 0;
+    for (int i = 0; i < len; i++) {
+        if ((bytes[i] & 0xc0) != 0x80 || i == 0) starts[n++] = i;
+    }
+    starts[n] = len;
+    // Token of symbols i and i + 1
+    for (int i = 0; i + 1 < n; i++) pairs[i] = vocab_find(bytes + starts[i], starts[i + 2] - starts[i]);
+    for (;;) {
+        int best = -1;
+        for (int i = 0; i + 1 < n; i++) {
+            if (pairs[i] != -1 && (best == -1 || pairs[i] < pairs[best])) best = i;
+        }
+        if (best == -1) break;
+        memmove(starts + best + 1, starts + best + 2, (size_t)(n - best - 1) * sizeof(int));
+        memmove(pairs + best, pairs + best + 1, (size_t)(n - best - 2) * sizeof(int));
+        n--;
+        if (best > 0) pairs[best - 1] = vocab_find(bytes + starts[best - 1], starts[best + 1] - starts[best - 1]);
+        if (best + 1 < n) pairs[best] = vocab_find(bytes + starts[best], starts[best + 2] - starts[best]);
+    }
+    for (int i = 0; i < n; i++) {
+        int id = vocab_find(bytes + starts[i], starts[i + 1] - starts[i]);
+        if (id != -1) {
+            push_token(tokens, n_tokens, id);
+        } else {
+            // Character out of the Gemma vocabulary: one <0xNN> token per byte
+            int byte_token = find_special_token("<0x00>");
+            for (int k = starts[i]; k < starts[i + 1] && byte_token != -1; k++) {
+                push_token(tokens, n_tokens, byte_token + bytes[k]);
+            }
+        }
+    }
+}
+
 // Tokenize text and append its tokens to tokens[*n_tokens...]
 void bpe_append(const char *text, int *tokens, int *n_tokens) {
     if (!text || !*text) return;
 
-    // Convert text based on tokenizer type
-    char* encoded_text;
-    if (use_sentencepiece) {
-        encoded_text = text_to_sentencepiece(text);
-    } else {
-        encoded_text = text_to_tiktoken(text);
-    }
-    if (!encoded_text) return;
-
     // Build the vocabulary lookup table on first use
     build_vocab_hash();
+    init_tiktoken_encode_map();
 
-    const unsigned char* bytes = (const unsigned char*)encoded_text;
-    size_t text_len = strlen(encoded_text);
-    size_t max_len = tokenizer.max_token_length;
-    size_t pos = 0;
+    // A byte of the text is up to 3 bytes in the vocabulary
+    size_t max_len = strlen(text) * 3 + 1;
+    int* starts = malloc(max_len * (2 * sizeof(int) + 1));
+    if (!starts) return;
+    int* pairs = starts + max_len;
+    unsigned char* bytes = (unsigned char*)(pairs + max_len);
 
-    while (pos < text_len) {
-        size_t limit = text_len - pos;
-        if (limit > max_len) limit = max_len;
-        int best_len = 0;
-        int best_id = vocab_longest_match(bytes + pos, limit, &best_len);
-
-        if (best_id != -1) {
-            push_token(tokens, n_tokens, best_id);
-            pos += best_len;
+    const unsigned char* s = (const unsigned char*)text;
+    while (*s) {
+        size_t whole = use_sentencepiece ? gemma_whole(s) : 0;
+        size_t n = whole;
+        int len = 0;
+        if (whole) {
+            memcpy(bytes, s, n);
+            len = (int)n;
+        } else if (use_sentencepiece) {
+            // A space and the characters up to the next one; ▁ is the space
+            if (s[0] == ' ') {
+                len = write_utf8((char*)bytes, 0x2581);
+                n = 1;
+            }
+            while (s[n] && s[n] != ' ' && !gemma_whole(s + n)) bytes[len++] = s[n++];
         } else {
-            // No token starts here - skip this byte
-            pos++;
+            n = llama_word(s);
+            for (size_t k = 0; k < n; k++) len += write_utf8((char*)bytes + len, tiktoken_byte_to_unicode[s[k]]);
         }
+        int id = whole || !use_sentencepiece ? vocab_find(bytes, len) : -1;
+        if (id != -1) push_token(tokens, n_tokens, id);
+        else encode_word(bytes, len, starts, pairs, tokens, n_tokens);
+        s += n;
     }
 
-    free(encoded_text);
+    free(starts);
 }
 
 void bpe_encode(const char *text, int *tokens, int *n_tokens) {
@@ -5457,15 +5496,6 @@ int init_tokenizer_from_gguf(GGUFFile* gguf, Config* p) {
         tokenizer.vocab_offsets = gguf->vocab_offsets;
         gguf->vocab_data = NULL;
         gguf->vocab_offsets = NULL;
-
-        // Track max token length
-        tokenizer.max_token_length = 0;
-        for (int i = 0; i < tokenizer.vocab_size; i++) {
-            unsigned int len = (unsigned int)vocab_token_len(i);
-            if (len > tokenizer.max_token_length) {
-                tokenizer.max_token_length = len;
-            }
-        }
 
         // Update config vocab_size if GGUF has different size
         if (p->vocab_size != tokenizer.vocab_size) {
@@ -6448,7 +6478,7 @@ int main(int argc, char *argv[]) {
     malloc_run_state(&state, &config);
 
     // Scratch block for the tokenizer tables, then the prefill buffers, then the logits
-    run_scratch_size = vocab_hash_size(NULL, NULL);
+    run_scratch_size = vocab_hash_size(NULL);
     if (prefill_buffers_size(&state, &config) > run_scratch_size) {
         run_scratch_size = prefill_buffers_size(&state, &config);
     }
