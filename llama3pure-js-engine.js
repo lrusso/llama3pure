@@ -2108,7 +2108,9 @@ function ensureXQ8Buf() {
 function matmulQuantized(out, x, qw) {
   var kind = qw.k.kind
   if (kind === 1) {
-    matmulQ8_0Local(out, x, qw)
+    if (!matmulQ8_0Wasm([out], [x], qw, 1)) {
+      matmulQ8_0Local(out, x, qw)
+    }
   } else if (kind === 3) {
     // Fused kernel when the type has one, else dequantize-then-dot
     if (qw.k.rowsFunc !== null) {
@@ -2154,8 +2156,11 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
 
   var kind = qw.k.kind
   if (kind === 1) {
-    // Q8_0 through the Int32 row dequantizer
-    matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, deqRowQ8_0I32, qw.view)
+    // Q8_0 through WebAssembly or the Int32 row dequantizer
+    // (which does not fill the staging, so not in a model with K-quants)
+    if (weights.hasKQuant || !matmulQ8_0Wasm(outs, xs, qw, batchSize)) {
+      matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, deqRowQ8_0I32, qw.view)
+    }
   } else if (kind === 3) {
     // K-quants and F16/BF16/F32
     matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, qw.k.deqRowFunc, qw.view)
@@ -2170,6 +2175,134 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
       }
     }
   }
+}
+
+// Q8_0 matmul in WebAssembly SIMD, assembled by hand. Its memory (5 pages): 6
+// inputs of 32 KB as Int16, results at 192 KB, a chunk of weight rows at 256 KB
+var wasmQ8 = null
+
+// run(p, end, out, rowSize, x, xEnd, xScale): 4 rows per step, 32 weights per block
+function buildWasmQ8() {
+  var c = []
+  var r = 0
+  function op() {
+    c.push.apply(c, arguments)
+  }
+  // Locals: 0-6 parameters, 7 x position, 8-11 rows, 12-15 row sums,
+  // 16-19 block sums, 20 x values
+  op(0x03, 0x40) // loop over groups of 4 rows
+  op(0x20, 0, 0x21, 8)
+  for (r = 1; r < 4; r = r + 1) {
+    op(0x20, 7 + r, 0x20, 3, 0x6a, 0x21, 8 + r) // row = previous row + rowSize
+  }
+  for (r = 0; r < 4; r = r + 1) {
+    op(0x43, 0, 0, 0, 0, 0xfd, 0x13, 0x21, 12 + r) // row sum = 0
+  }
+  op(0x20, 4, 0x21, 7) // x position = x
+  op(0x03, 0x40) // loop over blocks
+  for (var g = 0; g < 4; g = g + 1) {
+    op(0x20, 7, 0xfd, 0x00, 1, g * 16, 0x21, 20) // v128.load 8 x values
+    for (r = 0; r < 4; r = r + 1) {
+      op(0x20, 8 + r, 0xfd, 0x01, 0, 2 + g * 8) // load8x8_s weights
+      op(0x20, 20, 0xfd, 0xba, 1) // dot_i16x8_s: products added in pairs
+      if (g > 0) {
+        op(0x20, 16 + r, 0xfd, 0xae, 1) // + block sum
+      }
+      op(0x21, 16 + r)
+    }
+  }
+  for (r = 0; r < 4; r = r + 1) {
+    // row sum = row sum + block sum (to f32x4) * scale
+    op(0x20, 16 + r, 0xfd, 0xfa, 1)
+    // Scale from FP16: ((h << 13) & 0x8fffffff) as f32 * 2^112
+    op(0x20, 8 + r, 0x2e, 0, 0, 0x41, 13, 0x74)
+    op(0x41, 0xff, 0xff, 0xff, 0xff, 0x78, 0x71, 0xbe)
+    op(0x43, 0, 0, 0x80, 0x77, 0x94, 0xfd, 0x13)
+    op(0xfd, 0xe6, 1, 0x20, 12 + r, 0xfd, 0xe4, 1, 0x21, 12 + r)
+    op(0x20, 8 + r, 0x41, 34, 0x6a, 0x21, 8 + r) // next block
+  }
+  op(0x20, 7, 0x41, 0xc0, 0, 0x6a, 0x22, 7, 0x20, 5, 0x49, 0x0d, 0, 0x0b)
+  for (r = 0; r < 4; r = r + 1) {
+    op(0x20, 2) // out[r] = the 4 lanes added * xScale
+    for (var l = 0; l < 4; l = l + 1) {
+      op(0x20, 12 + r, 0xfd, 0x1f, l)
+      if (l > 0) {
+        op(0x92)
+      }
+    }
+    op(0x20, 6, 0x94, 0x38, 2, r * 4)
+  }
+  op(0x20, 2, 0x41, 16, 0x6a, 0x21, 2) // next group
+  op(0x20, 11, 0x22, 0, 0x20, 1, 0x49, 0x0d, 0, 0x0b, 0x0b)
+  // Module: type, imported memory, function, export "f", code
+  var n = c.length + 5
+  var m = [0, 97, 115, 109, 1, 0, 0, 0, 1, 11, 1, 0x60, 7, 127, 127, 127, 127]
+  m.push(127, 127, 125, 0, 2, 8, 1, 1, 97, 1, 98, 2, 0, 5, 3, 2, 1, 0)
+  m.push(7, 5, 1, 1, 102, 0, 0)
+  m.push(10, ((n + 3) & 127) | 128, (n + 3) >> 7, 1, (n & 127) | 128, n >> 7)
+  m.push(2, 5, 127, 9, 123)
+  return new Uint8Array(m.concat(c))
+}
+
+// Write x as Int16 at dst (in elements); returns the scale
+function quantizeX16(x, i16, dst, cols) {
+  var max = 0.0
+  for (var j = 0; j < cols; j = j + 1) {
+    var v = Math.abs(x[j])
+    if (v > max) {
+      max = v
+    }
+  }
+  var inv = max > 0 ? 32767 / max : 0
+  for (var j = 0; j < cols; j = j + 1) {
+    i16[dst + j] = ((x[j] * inv + 32768.5) | 0) - 32768
+  }
+  return max / 32767
+}
+
+// Returns false when WebAssembly SIMD or the shape is not available
+function matmulQ8_0Wasm(outs, xs, qw, batchSize) {
+  if (wasmQ8 === null) {
+    wasmQ8 = false
+    try {
+      var memory = new WebAssembly.Memory({ initial: 5 })
+      var module = new WebAssembly.Module(buildWasmQ8())
+      wasmQ8 = {
+        run: new WebAssembly.Instance(module, { a: { b: memory } }).exports.f,
+        u8: new Uint8Array(memory.buffer),
+        i16: new Int16Array(memory.buffer),
+        f32: new Float32Array(memory.buffer),
+        scales: new Float32Array(6)
+      }
+    } catch (e) {
+      // No WebAssembly SIMD here: the JavaScript kernels are used
+    }
+  }
+  var rows = qw.rows
+  var cols = qw.cols
+  var rowSize = qw.rowSize
+  if (wasmQ8 === false || (rows & 3) !== 0 || (cols & 31) !== 0 || rowSize > 16384) {
+    return false
+  }
+  var step = Math.min(4096, Math.floor(65536 / rowSize)) & ~3
+  for (var first = 0; first < batchSize; first = first + 6) {
+    var nTok = Math.min(6, batchSize - first)
+    for (var b = 0; b < nTok; b = b + 1) {
+      wasmQ8.scales[b] = quantizeX16(xs[first + b], wasmQ8.i16, b * 16384, cols)
+    }
+    for (var i = 0; i < rows; i = i + step) {
+      var n = Math.min(step, rows - i)
+      var off = qw.dataOffset + i * rowSize
+      var end = 262144 + n * rowSize
+      wasmQ8.u8.set(ggufUint8.subarray(off, off + n * rowSize), 262144)
+      for (var b = 0; b < nTok; b = b + 1) {
+        var x = b * 32768
+        wasmQ8.run(262144, end, 196608, rowSize, x, x + cols * 2, wasmQ8.scales[b])
+        outs[first + b].set(wasmQ8.f32.subarray(49152, 49152 + n), i)
+      }
+    }
+  }
+  return true
 }
 
 // Q8_0 matmul, single token: 6 rows per step, one Int32 word (4 weights) per

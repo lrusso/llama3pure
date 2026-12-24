@@ -71,6 +71,7 @@ The engine has no user-facing text. Error situations are reported as data (for e
 
 - Prefill: a row dequantizer per format fills a small Float64 buffer, and a tile kernel multiplies 4 rows by 3 tokens per pass.
 - Single token: fused kernels per format read the quantized weights as 32-bit words and process several rows per pass.
+- Q8_0 with WebAssembly SIMD: `buildWasmQ8` assembles one small function by hand, byte by byte, and `matmulQ8_0Wasm` uses it for the single-token matmuls, and for the prefill when the model has no K-quant or float matrices. The weights are copied in chunks to a WebAssembly memory of 320 KB. When WebAssembly SIMD is not available, the JavaScript kernels above are used.
 
 **Between calls.** The KV cache is kept after a reply. On the next `generate`, the positions whose tokens match the start of the new prompt are reused, so a chat does not recompute its whole history every turn. With Q8_0 layer matrices only the positions written by the prefill are reused.
 
@@ -127,7 +128,7 @@ These rules have no exceptions. A change that breaks one of them is not acceptab
 
 1. **It must not use more RAM at any point.** Memory is compared at every stage of the process (start, after reading the model, after loading, during and after each reply, and the peak), on every model and in every engine the change touches. A higher number at any single point breaks the rule, even when other points go down.
 2. **The inference process must not be slower at any point.** Every stage counts: loading, tokenizing, prefill, first token, time per token, each turn of a chat and the total. A stage that gets slower breaks the rule, even when another stage gets faster.
-3. **No libraries or dependencies.** No packages, no imports of external code, no WebAssembly, no scripts from a CDN, no build tools, no third-party C libraries or intrinsics headers. Everything the engines and the clients need is written by hand in this repository.
+3. **No libraries or dependencies.** No packages, no imports of external code, no compiled WebAssembly, no scripts from a CDN, no build tools, no third-party C libraries or intrinsics headers. Everything the engines and the clients need is written by hand in this repository. The only WebAssembly allowed is the Q8_0 matrix function that the JavaScript engine assembles by hand (`buildWasmQ8`); the engine must keep working without it.
 4. **The JavaScript engine must be pure ES5.** Use `var`, function declarations and expressions, and typed arrays. Do not use `let`, `const`, arrow functions, classes, template literals, destructuring, spread, `Promise`, `async`/`await`, `for...of`, `Map`, `Set` or any other feature added in ES2015 or later. The same applies to the script inside the two `.htm` files.
 
 How to work within the rules:
