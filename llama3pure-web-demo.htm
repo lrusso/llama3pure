@@ -527,7 +527,9 @@
               if (data.error !== "read") {
                 loadingMessage.innerText = t("error_model")
               } else {
-                loadingMessage.innerText = t(workerFile ? "error_read" : "error_download")
+                loadingMessage.innerText = t(
+                  workerFile ? "error_read" : "error_download"
+                )
               }
               break
 
@@ -1917,7 +1919,9 @@
         var reader = new FileReader()
 
         reader.addEventListener("load", function () {
-          worker.postMessage({ type: "piece", buffer: reader.result }, [reader.result])
+          worker.postMessage({ type: "piece", buffer: reader.result }, [
+            reader.result,
+          ])
         })
 
         reader.addEventListener("error", function () {

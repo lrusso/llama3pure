@@ -164,16 +164,16 @@ worker.postMessage({
 })
 ```
 
-| Parameter    |    Type     | Required | Description                                                                                             |         Default Value          |
-| :----------- | :---------: | :------: | :------------------------------------------------------------------------------------------------------ | :----------------------------: |
-| type         |   string    |   Yes    | Must be `load`                                                                                          |               -                |
-| file         |    File     |   Yes    | The GGUF model file. `model`, an ArrayBuffer with its contents, can be sent instead.                    |               -                |
-| systemPrompt |   string    |    No    | System prompt prepended to every conversation.                                                          | `You are a helpful assistant.` |
-| maxTokens    |   number    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
-| contextSize  |   number    |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
-| topP         |   number    |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| topK         |   number    |    No    | Top-K sampling. Only the K most probable tokens are considered at each step.                            |               40               |
+| Parameter    |  Type  | Required | Description                                                                                             |         Default Value          |
+| :----------- | :----: | :------: | :------------------------------------------------------------------------------------------------------ | :----------------------------: |
+| type         | string |   Yes    | Must be `load`                                                                                          |               -                |
+| file         |  File  |   Yes    | The GGUF model file. `model`, an ArrayBuffer with its contents, can be sent instead.                    |               -                |
+| systemPrompt | string |    No    | System prompt prepended to every conversation.                                                          | `You are a helpful assistant.` |
+| maxTokens    | number |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
+| contextSize  | number |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
+| temperature  | number |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
+| topP         | number |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
+| topK         | number |    No    | Top-K sampling. Only the K most probable tokens are considered at each step.                            |               40               |
 
 - Step 2: Generate a response
 

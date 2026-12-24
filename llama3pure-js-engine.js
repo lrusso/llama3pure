@@ -2554,7 +2554,11 @@ function ensureVocabTables() {
   // At the end of the idle metadata, or apart when the scratch isn't there
   var lengths =
     state.scratchCut > 0
-      ? new Lengths(ggufData, (idleOffset + idleBytes - n * Lengths.BYTES_PER_ELEMENT) & ~1, n)
+      ? new Lengths(
+          ggufData,
+          (idleOffset + idleBytes - n * Lengths.BYTES_PER_ELEMENT) & ~1,
+          n
+        )
       : new Lengths(n)
   var sparseCum = new Uint32Array(((n - 1) >> 8) + 1)
   var dv = dataView
@@ -2663,7 +2667,10 @@ function tokenToBytes(token) {
   var i = 0
   while (i < piece.length) {
     var start = i
-    while (i < piece.length && tiktokenUnicodeToByte[piece.charCodeAt(i)] === undefined) {
+    while (
+      i < piece.length &&
+      tiktokenUnicodeToByte[piece.charCodeAt(i)] === undefined
+    ) {
       i = i + 1
     }
     if (i > start) {
@@ -2802,7 +2809,11 @@ function bpeEncode(text, tokens) {
     var word = match[0]
     // Single spaces are \u2581 in the Gemma vocabulary
     var bytes = encodeStringToUTF8(
-      !isGemma ? textToTiktoken(word) : match[1] ? word : word.replace(/ /g, "\u2581")
+      !isGemma
+        ? textToTiktoken(word)
+        : match[1]
+          ? word
+          : word.replace(/ /g, "\u2581")
     )
     var whole = !isGemma || match[1] ? vocabFind(bytes, 0, bytes.length) : -1
     if (whole !== -1) {
@@ -4312,7 +4323,14 @@ function gpuPlanMatrix(jobs, matrices) {
   var t = { bits: 0, w: null, s: null, rows: 0, cols: cols, left: matrices.length }
   for (var i = 0; i < matrices.length; i = i + 1) {
     var m = matrices[i]
-    jobs.push({ at: m.at, matrix: m, textures: t, first: t.rows, count: m.rows, row: 0 })
+    jobs.push({
+      at: m.at,
+      matrix: m,
+      textures: t,
+      first: t.rows,
+      count: m.rows,
+      row: 0,
+    })
     t.rows = t.rows + m.rows
   }
   t.bits = gpuPanelBits(t.rows, cols)
