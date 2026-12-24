@@ -12,7 +12,7 @@ llama3pure runs Llama 3 and Gemma 3 language models from GGUF files with no exte
 | Node.js     | `llama3pure-js-engine.js` | Imported as a module and called as a function     |
 | Web         | `llama3pure-js-engine.js` | The same file, started as a Web Worker by a page  |
 
-The JavaScript engine is one file used both by Node.js and by the browser, and it only runs Q8_0 models. In the browser the whole model runs in the GPU with WebGL when it can. The C engine is a separate implementation of the same pipeline.
+Both engines only run Q8_0 models. The JavaScript engine is one file used both by Node.js and by the browser. In the browser the whole model runs in the GPU with WebGL when it can. The C engine is a separate implementation of the same pipeline.
 
 ## Files
 
@@ -29,7 +29,7 @@ The JavaScript engine is one file used both by Node.js and by the browser, and i
 | `index.html`                    | Landing page of the project site                                   |
 | `README.md`                     | User documentation: arguments, parameters, messages, tested models |
 
-GGUF model files are not part of the repository. `tests.js` lists the file names it looks for in the repository folder and skips the ones that are missing. All of them are Q8_0, the only format that the JavaScript engine runs.
+GGUF model files are not part of the repository. `tests.js` lists the file names it looks for in the repository folder and skips the ones that are missing. All of them are Q8_0, the only format that the engines run.
 
 ## The inference pipeline (both engines)
 
@@ -44,7 +44,7 @@ Both engines do the same steps in the same order:
 
 Common details:
 
-- **Supported weight formats**: the JavaScript engine only runs models with Q8_0 matrices and F32 normalization weights, and gives an error with anything else. The C engine supports F32, F16, BF16, Q8_0, the block-32 formats (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) and the K-quants (Q2_K to Q6_K). Each format has its own dequantizer and its own matrix kernels.
+- **Supported weight formats**: both engines only run models with Q8_0 matrices and F32 normalization weights, and give an error with anything else.
 - **KV cache**: the keys and values of attention are stored quantized to Q8_0, and the cache grows as the conversation gets longer instead of being reserved for the whole context. The JavaScript engine makes room for the whole prompt at once before the prefill, so no old copies are left behind while it reads. In JavaScript mode the cache is made of chunks of 256 positions that are never copied, and the ones that left the sliding window of Gemma are dropped (`trimKv`). With WebGL it is in two textures of half floats.
 - **RoPE scaling**: the models trained for long contexts say in the file how to scale the positions, and without it the replies get worse. Llama 3.1 and 3.2 have a tensor, `rope_freqs.weight`, that divides every frequency. Gemma 3 4B has a factor (`rope.scaling.factor`) that divides the frequencies of the layers without a window. With WebGL the tensor arrives with the weights, in `gpuUploadNorm`.
 - **Gemma specifics**: sliding-window attention on the local layers, extra normalization steps, GELU activation and soft-capping of the final logits. Llama uses SiLU.
@@ -101,7 +101,7 @@ That runs `gcc -O3 -o llama3pure llama3pure-c-engine.c -lm`. On Windows the READ
 
 **How it runs.** Each execution is one reply: the program reads its arguments, maps the model file into memory, encodes the prompt (`-prompt`) or the JSON chat history (`-chathistory`), runs the prefill, generates the reply to standard output and exits. Nothing is kept between executions, so there is no KV cache reuse between turns. The arguments are listed in `README.md`.
 
-**Structure.** The file follows the same order as the pipeline: GGUF definitions, model structures and memory management, FP16 table, dequantizers, matrix kernels, Q8_0 KV cache, GGUF parsing, weight loading, the transformer blocks, the tokenizer, the chat template and chat-history parsing, and `main`.
+**Structure.** The file follows the same order as the pipeline: GGUF definitions, model structures and memory management, FP16 table, Q8_0 dequantizer, Q8_0 KV cache, matrix kernels, GGUF parsing, weight loading, the transformer blocks, the tokenizer, the chat template and chat-history parsing, and `main`.
 
 **Kernels.** The matrix kernels are written in portable C so the compiler can vectorize them: rows are dequantized in interleaved groups and multiplied by several tokens at once in the prefill, and the last prompt token is computed inside the last prefill batch. No compiler-specific intrinsics headers are used.
 

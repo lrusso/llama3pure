@@ -5,7 +5,7 @@ Designed by Leonardo Javier Russo
 https://www.lrusso.com
 
 C Engine for LLM Inference - Llama-3 and Gemma-3 Transformer models.
-Supports GGUF file format with various quantization types.
+Runs GGUF files with Q8_0 weights.
 
 ----------------------------------------------------------------------------
 */
@@ -92,121 +92,23 @@ enum gguf_type {
     GGUF_TYPE_FLOAT64 = 12,
 };
 
-// GGML tensor types (quantization formats)
+// GGML tensor types: Q8_0 for the matrices and F32 for the normalization weights
 enum ggml_type {
-    GGML_TYPE_F32     = 0,
-    GGML_TYPE_F16     = 1,
-    GGML_TYPE_Q4_0    = 2,
-    GGML_TYPE_Q4_1    = 3,
-    GGML_TYPE_Q5_0    = 6,
-    GGML_TYPE_Q5_1    = 7,
-    GGML_TYPE_Q8_0    = 8,
-    GGML_TYPE_Q8_1    = 9,
-    GGML_TYPE_Q2_K    = 10,
-    GGML_TYPE_Q3_K    = 11,
-    GGML_TYPE_Q4_K    = 12,
-    GGML_TYPE_Q5_K    = 13,
-    GGML_TYPE_Q6_K    = 14,
-    GGML_TYPE_Q8_K    = 15,
-    GGML_TYPE_IQ4_NL  = 20,
-    GGML_TYPE_BF16    = 29,
-    GGML_TYPE_BF16_ALT = 30,
+    GGML_TYPE_F32  = 0,
+    GGML_TYPE_Q8_0 = 8,
 };
 
-// Block sizes for quantized types
-#define QK4_0 32
-#define QK4_1 32
-#define QK5_0 32
-#define QK5_1 32
-#define QK8_0 32
-#define QK_K 256
-#define QK4_NL 32  // IQ4_NL block size
+#define QK8_0 32  // weights per block
 #define Q8_0_BLOCK_SIZE 34  // 2 bytes FP16 scale + 32 bytes int8 quants
 #define PREFILL_BATCH_SIZE 32
 #define RELEASE_INTERVAL 64  // positions between two releases of the memory of the past ones
 #define VOCAB_STRIDE 32  // tokens per offset kept once the prompt is tokenized
 
-// Quantization block structures
-typedef struct {
-    uint16_t d;       // delta (fp16)
-    uint8_t qs[QK4_0 / 2];  // nibbles / quants
-} block_q4_0;
-
-typedef struct {
-    uint16_t d;       // delta (fp16)
-    uint16_t m;       // min (fp16)
-    uint8_t qs[QK4_1 / 2];  // nibbles / quants
-} block_q4_1;
-
-typedef struct {
-    uint16_t d;       // delta (fp16)
-    uint8_t qh[4];    // 5th bit of quants
-    uint8_t qs[QK5_0 / 2];  // nibbles / quants
-} block_q5_0;
-
-typedef struct {
-    uint16_t d;       // delta (fp16)
-    uint16_t m;       // min (fp16)
-    uint8_t qh[4];    // 5th bit of quants
-    uint8_t qs[QK5_1 / 2];  // nibbles / quants
-} block_q5_1;
-
+// Q8_0 block
 typedef struct {
     uint16_t d;       // delta (fp16)
     int8_t  qs[QK8_0];    // quants
 } block_q8_0;
-
-// Q4_K block
-typedef struct {
-    uint16_t d;       // super-block scale (fp16)
-    uint16_t dmin;    // super-block min (fp16)
-    uint8_t scales[12];  // scales and mins, quantized with 6 bits
-    uint8_t qs[QK_K/2];  // 4-bit quants
-} block_q4_K;
-
-// Q2_K block
-typedef struct {
-    uint8_t scales[QK_K/16]; // scales and mins, quantized with 4 bits
-    uint8_t qs[QK_K/4];      // quants, 2 bits per weight
-    uint16_t d;              // super-block scale (fp16)
-    uint16_t dmin;           // super-block min (fp16)
-} block_q2_K;
-
-// Q3_K block
-typedef struct {
-    uint8_t hmask[QK_K/8];   // quants - high bit
-    uint8_t qs[QK_K/4];      // quants - low 2 bits
-    uint8_t scales[12];      // scales, quantized with 6 bits
-    uint16_t d;              // super-block scale (fp16)
-} block_q3_K;
-
-// Q5_K block
-typedef struct {
-    uint16_t d;              // super-block scale (fp16)
-    uint16_t dmin;           // super-block min (fp16)
-    uint8_t scales[12];      // scales and mins, quantized with 6 bits
-    uint8_t qh[QK_K/8];      // quants, high bit
-    uint8_t qs[QK_K/2];      // quants, low 4 bits
-} block_q5_K;
-
-// Q6_K block
-typedef struct {
-    uint8_t ql[QK_K/2];   // quants, lower 4 bits
-    uint8_t qh[QK_K/4];   // quants, upper 2 bits
-    int8_t  scales[QK_K/16]; // scales, quantized with 8 bits
-    uint16_t d;           // super-block scale (fp16)
-} block_q6_K;
-
-// IQ4_NL block - non-linear 4-bit quantization
-typedef struct {
-    uint16_t d;           // delta (fp16)
-    uint8_t qs[QK4_NL/2]; // nibbles / quants
-} block_iq4_nl;
-
-// IQ4_NL lookup table for dequantization (non-linear values)
-static const int8_t kvalues_iq4nl[16] = {
-    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
-};
 
 // ----------------------------------------------------------------------------
 // Transformer and RunState structs, and related memory management
@@ -232,32 +134,17 @@ typedef struct {
     int swa_pattern;                  // SWA pattern (6 for Gemma3: every 6th layer is dense)
 } Config;
 
-// Forward declarations for function pointer types used in QuantizedTensor
-// Actual typed versions (vec_dot_q8_func, vec_dot_func) defined later
-typedef float (*cached_q8_func)(const block_q8_0*, const void*, int);
-typedef float (*cached_dot_func)(const float*, const void*, int);
-typedef void (*deq_row_func)(const void* src, float* dst, int k);
-typedef void (*rows4_func)(const void* src, size_t row_size, float* restrict dst, int k);
-
-// Quantized tensor - keeps weights in compressed form
+// Q8_0 matrix - keeps weights in compressed form
 typedef struct {
     void* data;           // raw quantized data (points into mmap'd file)
-    enum ggml_type type;  // quantization type
-    int n_elements;       // total number of elements (for output dimension)
     int rows;             // number of rows (output dim for matmul)
     int cols;             // number of cols (input dim for matmul)
-    // cached per-tensor values to avoid re-dispatch in matmul
-    size_t row_size;                // bytes per row (precomputed)
-    cached_q8_func q8_func;        // cached Q8_0 input dot function
-    cached_dot_func dot_func;      // cached float input dot function
-    deq_row_func deq_func;        // cached dequantize-row function (Q8_0 + K-quants)
-    rows4_func rows4_func;        // cached 4-row interleaved conversion (float formats, Q8_0, K-quants)
+    size_t row_size;      // bytes per row (precomputed)
 } QuantizedTensor;
 
 typedef struct {
     // token embedding - kept quantized, dequantized on-demand per token
     void* token_embedding_data;       // raw quantized data (points into mmap'd file)
-    enum ggml_type token_embedding_type;  // quantization type of embeddings
     size_t token_embedding_row_size;  // bytes per embedding row
     // weights for rmsnorms - small, kept as float
     float* rms_att_weight; // (layer, dim) rmsnorm weights
@@ -341,8 +228,6 @@ typedef struct {
     float* batch_v;       // PREFILL_BATCH_SIZE * kv_dim
     float* batch_hb;      // PREFILL_BATCH_SIZE * hidden_dim
     float* batch_hb2;     // PREFILL_BATCH_SIZE * hidden_dim
-    block_q8_0* batch_q8; // PREFILL_BATCH_SIZE * max_q8_blocks
-    int batch_q8_stride;  // max_q8_blocks per batch element
     int max_dim;          // max(dim, q_dim) - stride for batch_xb
 } RunState;
 
@@ -481,11 +366,6 @@ void malloc_run_state(RunState* s, Config* p, const float* rope_factors) {
     // Batch buffers for prefill: carved out of the scratch block by use_prefill_buffers()
     s->max_dim = max_dim;
 
-    int max_cols = p->dim;
-    if (q_dim > max_cols) max_cols = q_dim;
-    if (p->hidden_dim > max_cols) max_cols = p->hidden_dim;
-    s->batch_q8_stride = (max_cols + QK8_0 - 1) / QK8_0;
-
     if (!s->x || !s->xb || !s->xb2 || !s->hb || !s->hb2 || !s->q
      || !s->k || !s->v || !s->att || !s->key_cache
      || !s->rope_freqs || !s->rope_freqs_swa
@@ -524,7 +404,7 @@ static void rope_fill(RunState* s, int upto) {
 // Bytes of the prefill batch buffers (PREFILL_BATCH_SIZE rows of each)
 static size_t prefill_buffers_size(RunState* s, Config* p) {
     size_t row_floats = (size_t)p->dim * 2 + s->max_dim + s->q_dim + (size_t)s->kv_dim * 2 + (size_t)p->hidden_dim * 2;
-    return (size_t)PREFILL_BATCH_SIZE * (row_floats * sizeof(float) + (size_t)s->batch_q8_stride * sizeof(block_q8_0));
+    return (size_t)PREFILL_BATCH_SIZE * row_floats * sizeof(float);
 }
 
 // Prefill phase: the batch buffers take the scratch block
@@ -546,8 +426,6 @@ static void use_prefill_buffers(RunState* s, Config* p) {
     s->batch_hb = next;
     next += (size_t)PREFILL_BATCH_SIZE * p->hidden_dim;
     s->batch_hb2 = next;
-    next += (size_t)PREFILL_BATCH_SIZE * p->hidden_dim;
-    s->batch_q8 = (block_q8_0*)next;
 }
 
 // Generation phase: the logits take the scratch block
@@ -555,7 +433,6 @@ static void use_logits_buffer(RunState* s, Config* p) {
     s->batch_x = s->batch_xb = s->batch_xb2 = NULL;
     s->batch_q = s->batch_k = s->batch_v = NULL;
     s->batch_hb = s->batch_hb2 = NULL;
-    s->batch_q8 = NULL;
     s->logits = (float*)run_scratch;
     memset(s->logits, 0, (size_t)p->vocab_size * sizeof(float));
 }
@@ -656,97 +533,10 @@ static inline uint16_t fp32_to_fp16(float f) {
 #define HOT_KERNEL
 #endif
 
-// BF16 (bfloat16) to FP32 conversion
-// BF16 is simply the upper 16 bits of a float32
-static inline float bf16_to_fp32(uint16_t h) {
-    uint32_t result = (uint32_t)h << 16;
-    return *(float*)&result;
-}
-
 // ----------------------------------------------------------------------------
-// Dequantization functions
+// Dequantization of a row
 
-void dequantize_row_q4_0(const void* src, float* dst, int k) {
-    const block_q4_0* blocks = (const block_q4_0*)src;
-    int nb = k / QK4_0;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-
-        for (int j = 0; j < QK4_0/2; j++) {
-            const int x0 = (blocks[i].qs[j] & 0x0F) - 8;
-            const int x1 = (blocks[i].qs[j] >> 4) - 8;
-
-            dst[i*QK4_0 + j]           = x0 * d;
-            dst[i*QK4_0 + j + QK4_0/2] = x1 * d;
-        }
-    }
-}
-
-void dequantize_row_q4_1(const void* src, float* dst, int k) {
-    const block_q4_1* blocks = (const block_q4_1*)src;
-    int nb = k / QK4_1;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float m = fp16_to_fp32(blocks[i].m);
-
-        for (int j = 0; j < QK4_1/2; j++) {
-            const int x0 = blocks[i].qs[j] & 0x0F;
-            const int x1 = blocks[i].qs[j] >> 4;
-
-            dst[i*QK4_1 + j]           = x0 * d + m;
-            dst[i*QK4_1 + j + QK4_1/2] = x1 * d + m;
-        }
-    }
-}
-
-void dequantize_row_q5_0(const void* src, float* dst, int k) {
-    const block_q5_0* blocks = (const block_q5_0*)src;
-    int nb = k / QK5_0;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        uint32_t qh = blocks[i].qh[0] | (blocks[i].qh[1] << 8) |
-                      (blocks[i].qh[2] << 16) | (blocks[i].qh[3] << 24);
-
-        for (int j = 0; j < QK5_0/2; j++) {
-            const int xh_0 = ((qh >> j) & 1) << 4;
-            const int xh_1 = ((qh >> (j + 16)) & 1) << 4;
-
-            const int x0 = (blocks[i].qs[j] & 0x0F) | xh_0;
-            const int x1 = (blocks[i].qs[j] >> 4) | xh_1;
-
-            dst[i*QK5_0 + j]           = (x0 - 16) * d;
-            dst[i*QK5_0 + j + QK5_0/2] = (x1 - 16) * d;
-        }
-    }
-}
-
-void dequantize_row_q5_1(const void* src, float* dst, int k) {
-    const block_q5_1* blocks = (const block_q5_1*)src;
-    int nb = k / QK5_1;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float m = fp16_to_fp32(blocks[i].m);
-        uint32_t qh = blocks[i].qh[0] | (blocks[i].qh[1] << 8) |
-                      (blocks[i].qh[2] << 16) | (blocks[i].qh[3] << 24);
-
-        for (int j = 0; j < QK5_1/2; j++) {
-            const int xh_0 = ((qh >> j) & 1) << 4;
-            const int xh_1 = ((qh >> (j + 16)) & 1) << 4;
-
-            const int x0 = (blocks[i].qs[j] & 0x0F) | xh_0;
-            const int x1 = (blocks[i].qs[j] >> 4) | xh_1;
-
-            dst[i*QK5_1 + j]           = x0 * d + m;
-            dst[i*QK5_1 + j + QK5_1/2] = x1 * d + m;
-        }
-    }
-}
-
-void HOT_KERNEL dequantize_row_q8_0(const void* src, float* restrict dst, int k) {
+static void HOT_KERNEL dequantize_row_q8_0(const void* src, float* restrict dst, int k) {
     const block_q8_0* blocks = (const block_q8_0*)src;
     int nb = k / QK8_0;
 
@@ -767,840 +557,9 @@ void HOT_KERNEL dequantize_row_q8_0(const void* src, float* restrict dst, int k)
     }
 }
 
-// Helper function to decode scale and min for Q4_K/Q5_K formats
-static inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
-    if (j < 4) {
-        *d = q[j] & 63;
-        *m = q[j + 4] & 63;
-    } else {
-        *d = (q[j+4] & 0xF) | ((q[j-4] >> 6) << 4);
-        *m = (q[j+4] >>  4) | ((q[j-0] >> 6) << 4);
-    }
-}
-
-void HOT_KERNEL dequantize_row_q4_K(const void* src, float* restrict dst, int k) {
-    const block_q4_K* blocks = (const block_q4_K*)src;
-    int nb = k / QK_K;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float dmin = fp16_to_fp32(blocks[i].dmin);
-
-        const uint8_t* restrict q = blocks[i].qs;
-        uint8_t sc, m;
-        float* restrict y = dst + i * QK_K;
-
-        int is = 0;
-        for (int j = 0; j < QK_K; j += 64) {
-            get_scale_min_k4(is + 0, blocks[i].scales, &sc, &m);
-            const float d1 = d * sc;
-            const float m1 = dmin * m;
-            get_scale_min_k4(is + 1, blocks[i].scales, &sc, &m);
-            const float d2 = d * sc;
-            const float m2 = dmin * m;
-
-            // Low and high nibbles of the same 32 bytes in one loop: the
-            // compiler vectorizes it, the per-element expression is unchanged.
-            for (int l = 0; l < 32; ++l) {
-                y[l] = d1 * (q[l] & 0xF) - m1;
-                y[l + 32] = d2 * (q[l] >> 4) - m2;
-            }
-            y += 64;
-            q += 32;
-            is += 2;
-        }
-    }
-}
-
-// 32 Q2_K values at one 2-bit position: 16 with scale/min 1, 16 with scale/min 2.
-// A constant shift per call is what lets clang vectorize this loop.
-static inline void dequantize_q2_K_32(float* restrict y, const uint8_t* restrict q, int shift,
-                                      float dl1, float ml1, float dl2, float ml2) {
-    for (int l = 0; l < 16; ++l) {
-        y[l] = dl1 * ((q[l] >> shift) & 3) - ml1;
-        y[l + 16] = dl2 * ((q[l + 16] >> shift) & 3) - ml2;
-    }
-}
-
-void HOT_KERNEL dequantize_row_q2_K(const void* src, float* restrict dst, int k) {
-    const block_q2_K* blocks = (const block_q2_K*)src;
-    int nb = k / QK_K;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float min = fp16_to_fp32(blocks[i].dmin);
-
-        const uint8_t* q = blocks[i].qs;
-        const uint8_t* scales = blocks[i].scales;
-
-        float* y = dst + i * QK_K;
-        float dl[8], ml[8];
-
-        for (int n = 0; n < QK_K; n += 128) {
-            for (int j = 0; j < 8; ++j) {
-                uint8_t sc = scales[j];
-                dl[j] = d * (sc & 0xF);
-                ml[j] = min * (sc >> 4);
-            }
-            dequantize_q2_K_32(y, q, 0, dl[0], ml[0], dl[1], ml[1]);
-            dequantize_q2_K_32(y + 32, q, 2, dl[2], ml[2], dl[3], ml[3]);
-            dequantize_q2_K_32(y + 64, q, 4, dl[4], ml[4], dl[5], ml[5]);
-            dequantize_q2_K_32(y + 96, q, 6, dl[6], ml[6], dl[7], ml[7]);
-            y += 128;
-            q += 32;
-            scales += 8;
-        }
-    }
-}
-
-void HOT_KERNEL dequantize_row_q3_K(const void* src, float* restrict dst, int k) {
-    const block_q3_K* x = (const block_q3_K*)src;
-    int nb = k / QK_K;
-
-    const uint32_t kmask1 = 0x03030303;
-    const uint32_t kmask2 = 0x0f0f0f0f;
-
-    uint32_t aux[4];
-    const int8_t* scales = (const int8_t*)aux;
-
-    for (int i = 0; i < nb; i++) {
-        const float d_all = fp16_to_fp32(x[i].d);
-
-        const uint8_t* restrict q = x[i].qs;
-        const uint8_t* restrict hm = x[i].hmask;
-        uint8_t m = 1;
-
-        memcpy(aux, x[i].scales, 12);
-        uint32_t tmp = aux[2];
-        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
-        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-
-        int is = 0;
-        float* restrict y = dst + i * QK_K;
-        for (int n = 0; n < QK_K; n += 128) {
-            for (int j = 0; j < 4; ++j) {
-                const int shift = 2 * j;
-                const float dl1 = d_all * (scales[is++] - 32);
-                const float dl2 = d_all * (scales[is++] - 32);
-                for (int l = 0; l < 16; ++l) {
-                    y[l] = dl1 * ((int8_t)((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4));
-                    y[l + 16] = dl2 * ((int8_t)((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4));
-                }
-                y += 32;
-                m <<= 1;
-            }
-            q += 32;
-        }
-    }
-}
-
-void HOT_KERNEL dequantize_row_q5_K(const void* src, float* dst, int k) {
-    const block_q5_K* x = (const block_q5_K*)src;
-    int nb = k / QK_K;
-
-    for (int i = 0; i < nb; i++) {
-        const uint8_t* ql = x[i].qs;
-        const uint8_t* qh = x[i].qh;
-
-        const float d = fp16_to_fp32(x[i].d);
-        const float min = fp16_to_fp32(x[i].dmin);
-
-        int is = 0;
-        uint8_t sc, m;
-        uint8_t u1 = 1, u2 = 2;
-        float* y = dst + i * QK_K;
-
-        for (int j = 0; j < QK_K; j += 64) {
-            get_scale_min_k4(is + 0, x[i].scales, &sc, &m);
-            const float d1 = d * sc;
-            const float m1 = min * m;
-            get_scale_min_k4(is + 1, x[i].scales, &sc, &m);
-            const float d2 = d * sc;
-            const float m2 = min * m;
-
-            for (int l = 0; l < 32; ++l) {
-                *y++ = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
-            }
-            for (int l = 0; l < 32; ++l) {
-                *y++ = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
-            }
-
-            ql += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
-        }
-    }
-}
-
-void HOT_KERNEL dequantize_row_q6_K(const void* src, float* restrict dst, int k) {
-    const block_q6_K* x = (const block_q6_K*)src;
-    int nb = k / QK_K;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(x[i].d);
-
-        const uint8_t* restrict ql = x[i].ql;
-        const uint8_t* restrict qh = x[i].qh;
-        const int8_t* sc = x[i].scales;
-
-        float* restrict y = dst + i * QK_K;
-
-        for (int n = 0; n < QK_K; n += 128) {
-            // 16-element halves so each scale product is loop-invariant;
-            // d * sc[...] * q evaluates left to right, as before.
-            for (int h = 0; h < 2; h++) {
-                const float d0 = d * sc[h + 0];
-                const float d2 = d * sc[h + 2];
-                const float d4 = d * sc[h + 4];
-                const float d6 = d * sc[h + 6];
-                const uint8_t* restrict qlh = ql + 16 * h;
-                const uint8_t* restrict qhh = qh + 16 * h;
-                float* restrict yh = y + 16 * h;
-                for (int l = 0; l < 16; ++l) {
-                    const int8_t q1 = (int8_t)((qlh[l +  0] & 0xF) | (((qhh[l] >> 0) & 3) << 4)) - 32;
-                    const int8_t q2 = (int8_t)((qlh[l + 32] & 0xF) | (((qhh[l] >> 2) & 3) << 4)) - 32;
-                    const int8_t q3 = (int8_t)((qlh[l +  0]  >> 4) | (((qhh[l] >> 4) & 3) << 4)) - 32;
-                    const int8_t q4 = (int8_t)((qlh[l + 32]  >> 4) | (((qhh[l] >> 6) & 3) << 4)) - 32;
-                    yh[l +  0] = d0 * q1;
-                    yh[l + 32] = d2 * q2;
-                    yh[l + 64] = d4 * q3;
-                    yh[l + 96] = d6 * q4;
-                }
-            }
-            y  += 128;
-            ql += 64;
-            qh += 32;
-            sc += 8;
-        }
-    }
-}
-
-void dequantize_row_f16(const void* src, float* dst, int k) {
-    const uint16_t* src16 = (const uint16_t*)src;
-    for (int i = 0; i < k; i++) {
-        dst[i] = fp16_to_fp32(src16[i]);
-    }
-}
-
-void dequantize_row_bf16(const void* src, float* dst, int k) {
-    const uint16_t* src16 = (const uint16_t*)src;
-    for (int i = 0; i < k; i++) {
-        dst[i] = bf16_to_fp32(src16[i]);
-    }
-}
-
-// IQ4_NL dequantization - uses non-linear lookup table
-void dequantize_row_iq4_nl(const void* src, float* dst, int k) {
-    const block_iq4_nl* blocks = (const block_iq4_nl*)src;
-    int nb = k / QK4_NL;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const uint8_t* qs = blocks[i].qs;
-
-        for (int j = 0; j < QK4_NL/2; ++j) {
-            dst[i*QK4_NL + j]             = d * kvalues_iq4nl[qs[j] & 0xf];
-            dst[i*QK4_NL + j + QK4_NL/2]  = d * kvalues_iq4nl[qs[j] >> 4];
-        }
-    }
-}
-
-// Generic dequantization dispatcher
-float* dequantize_tensor(const void* src, int n_elements, enum ggml_type type) {
-    float* dst = malloc(n_elements * sizeof(float));
-    if (!dst) {
-        fprintf(stderr, "Failed to allocate memory for dequantization\n");
-        exit(1);
-    }
-
-    switch (type) {
-        case GGML_TYPE_F32:
-            memcpy(dst, src, n_elements * sizeof(float));
-            break;
-        case GGML_TYPE_F16:
-            dequantize_row_f16(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q4_0:
-            dequantize_row_q4_0(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q4_1:
-            dequantize_row_q4_1(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q5_0:
-            dequantize_row_q5_0(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q5_1:
-            dequantize_row_q5_1(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q8_0:
-            dequantize_row_q8_0(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q2_K:
-            dequantize_row_q2_K(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q3_K:
-            dequantize_row_q3_K(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q4_K:
-            dequantize_row_q4_K(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q5_K:
-            dequantize_row_q5_K(src, dst, n_elements);
-            break;
-        case GGML_TYPE_Q6_K:
-            dequantize_row_q6_K(src, dst, n_elements);
-            break;
-        case GGML_TYPE_IQ4_NL:
-            dequantize_row_iq4_nl(src, dst, n_elements);
-            break;
-        case GGML_TYPE_BF16:
-        case GGML_TYPE_BF16_ALT:
-            dequantize_row_bf16(src, dst, n_elements);
-            break;
-        default:
-            fprintf(stderr, "Unsupported quantization type: %d\n", type);
-            free(dst);
-            exit(1);
-    }
-
-    return dst;
-}
-
-// Dequantize a single row from quantized data into a caller-provided float buffer
-void dequantize_row(float* dst, const void* src, int n_cols, enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_F32:
-            memcpy(dst, src, n_cols * sizeof(float));
-            break;
-        case GGML_TYPE_F16:
-            dequantize_row_f16(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q4_0:
-            dequantize_row_q4_0(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q4_1:
-            dequantize_row_q4_1(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q5_0:
-            dequantize_row_q5_0(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q5_1:
-            dequantize_row_q5_1(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q8_0:
-            dequantize_row_q8_0(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q2_K:
-            dequantize_row_q2_K(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q3_K:
-            dequantize_row_q3_K(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q4_K:
-            dequantize_row_q4_K(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q5_K:
-            dequantize_row_q5_K(src, dst, n_cols);
-            break;
-        case GGML_TYPE_Q6_K:
-            dequantize_row_q6_K(src, dst, n_cols);
-            break;
-        case GGML_TYPE_IQ4_NL:
-            dequantize_row_iq4_nl(src, dst, n_cols);
-            break;
-        case GGML_TYPE_BF16:
-        case GGML_TYPE_BF16_ALT:
-            dequantize_row_bf16(src, dst, n_cols);
-            break;
-        default:
-            fprintf(stderr, "Unsupported quantization type in dequantize_row: %d\n", type);
-            exit(1);
-    }
-}
-
-// Get block size for quantization type
-int get_block_size(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_F32: return 1;
-        case GGML_TYPE_F16: return 1;
-        case GGML_TYPE_Q4_0: return QK4_0;
-        case GGML_TYPE_Q4_1: return QK4_1;
-        case GGML_TYPE_Q5_0: return QK5_0;
-        case GGML_TYPE_Q5_1: return QK5_1;
-        case GGML_TYPE_Q8_0: return QK8_0;
-        case GGML_TYPE_Q4_K: return QK_K;
-        case GGML_TYPE_Q6_K: return QK_K;
-        case GGML_TYPE_Q2_K: return QK_K;
-        case GGML_TYPE_Q3_K: return QK_K;
-        case GGML_TYPE_Q5_K: return QK_K;
-        case GGML_TYPE_IQ4_NL: return QK4_NL;
-        case GGML_TYPE_BF16: return 1;
-        case GGML_TYPE_BF16_ALT: return 1;
-        default: return 1;
-    }
-}
-
-// Get bytes per block for quantization type
-size_t get_type_size(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_F32: return sizeof(float);
-        case GGML_TYPE_F16: return sizeof(uint16_t);
-        case GGML_TYPE_BF16: return sizeof(uint16_t);
-        case GGML_TYPE_BF16_ALT: return sizeof(uint16_t);
-        case GGML_TYPE_Q4_0: return sizeof(block_q4_0);
-        case GGML_TYPE_Q4_1: return sizeof(block_q4_1);
-        case GGML_TYPE_Q5_0: return sizeof(block_q5_0);
-        case GGML_TYPE_Q5_1: return sizeof(block_q5_1);
-        case GGML_TYPE_Q8_0: return sizeof(block_q8_0);
-        case GGML_TYPE_Q2_K: return sizeof(block_q2_K);
-        case GGML_TYPE_Q3_K: return sizeof(block_q3_K);
-        case GGML_TYPE_Q4_K: return sizeof(block_q4_K);
-        case GGML_TYPE_Q5_K: return sizeof(block_q5_K);
-        case GGML_TYPE_Q6_K: return sizeof(block_q6_K);
-        case GGML_TYPE_IQ4_NL: return sizeof(block_iq4_nl);
-        default: return 0;
-    }
-}
-
-// ----------------------------------------------------------------------------
-// Fused quantized vector-matrix multiplication
-// These compute dot products directly from quantized weights without full dequantization
-// Each row is processed independently: xout[i] = dot(x, w_row[i])
-
-// Fused dot product for Q4_0: computes dot(x, quantized_row) for one row
-static inline float vec_dot_q4_0(const float* x, const void* w, int n) {
-    const block_q4_0* blocks = (const block_q4_0*)w;
-    int nb = n / QK4_0;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const uint8_t* qs = blocks[i].qs;
-        const float* xb = x + i * QK4_0;
-
-        float block_sum = 0.0f;
-        for (int j = 0; j < QK4_0/2; j++) {
-            const int x0 = (qs[j] & 0x0F) - 8;
-            const int x1 = (qs[j] >> 4) - 8;
-            block_sum += xb[j] * x0 + xb[j + QK4_0/2] * x1;
-        }
-        sum += block_sum * d;
-    }
-    return sum;
-}
-
-// Fused dot product for Q4_1
-static inline float vec_dot_q4_1(const float* x, const void* w, int n) {
-    const block_q4_1* blocks = (const block_q4_1*)w;
-    int nb = n / QK4_1;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float m = fp16_to_fp32(blocks[i].m);
-        const uint8_t* qs = blocks[i].qs;
-        const float* xb = x + i * QK4_1;
-
-        float block_sum = 0.0f;
-        float x_sum = 0.0f;
-        for (int j = 0; j < QK4_1/2; j++) {
-            const int x0 = qs[j] & 0x0F;
-            const int x1 = qs[j] >> 4;
-            block_sum += xb[j] * x0 + xb[j + QK4_1/2] * x1;
-            x_sum += xb[j] + xb[j + QK4_1/2];
-        }
-        sum += block_sum * d + x_sum * m;
-    }
-    return sum;
-}
-
-// Fused dot product for Q5_0
-static inline float vec_dot_q5_0(const float* x, const void* w, int n) {
-    const block_q5_0* blocks = (const block_q5_0*)w;
-    int nb = n / QK5_0;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        uint32_t qh = blocks[i].qh[0] | (blocks[i].qh[1] << 8) |
-                      (blocks[i].qh[2] << 16) | (blocks[i].qh[3] << 24);
-        const uint8_t* qs = blocks[i].qs;
-        const float* xb = x + i * QK5_0;
-
-        float block_sum = 0.0f;
-        for (int j = 0; j < QK5_0/2; j++) {
-            const int xh_0 = ((qh >> j) & 1) << 4;
-            const int xh_1 = ((qh >> (j + 16)) & 1) << 4;
-            const int x0 = ((qs[j] & 0x0F) | xh_0) - 16;
-            const int x1 = ((qs[j] >> 4) | xh_1) - 16;
-            block_sum += xb[j] * x0 + xb[j + QK5_0/2] * x1;
-        }
-        sum += block_sum * d;
-    }
-    return sum;
-}
-
-// Fused dot product for Q5_1
-static inline float vec_dot_q5_1(const float* x, const void* w, int n) {
-    const block_q5_1* blocks = (const block_q5_1*)w;
-    int nb = n / QK5_1;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float m = fp16_to_fp32(blocks[i].m);
-        uint32_t qh = blocks[i].qh[0] | (blocks[i].qh[1] << 8) |
-                      (blocks[i].qh[2] << 16) | (blocks[i].qh[3] << 24);
-        const uint8_t* qs = blocks[i].qs;
-        const float* xb = x + i * QK5_1;
-
-        float block_sum = 0.0f;
-        float x_sum = 0.0f;
-        for (int j = 0; j < QK5_1/2; j++) {
-            const int xh_0 = ((qh >> j) & 1) << 4;
-            const int xh_1 = ((qh >> (j + 16)) & 1) << 4;
-            const int x0 = (qs[j] & 0x0F) | xh_0;
-            const int x1 = (qs[j] >> 4) | xh_1;
-            block_sum += xb[j] * x0 + xb[j + QK5_1/2] * x1;
-            x_sum += xb[j] + xb[j + QK5_1/2];
-        }
-        sum += block_sum * d + x_sum * m;
-    }
-    return sum;
-}
-
-// Fused dot product for Q8_0
-static inline float vec_dot_q8_0(const float* x, const void* w, int n) {
-    const block_q8_0* blocks = (const block_q8_0*)w;
-    int nb = n / QK8_0;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const int8_t* qs = blocks[i].qs;
-        const float* xb = x + i * QK8_0;
-
-        float block_sum = 0.0f;
-        for (int j = 0; j < QK8_0; j++) {
-            block_sum += xb[j] * qs[j];
-        }
-        sum += block_sum * d;
-    }
-    return sum;
-}
-
-// Fused dot product for Q2_K
-static inline float vec_dot_q2_K(const float* x, const void* w, int n) {
-    const block_q2_K* blocks = (const block_q2_K*)w;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float dmin = fp16_to_fp32(blocks[i].dmin);
-        const uint8_t* q = blocks[i].qs;
-        const uint8_t* scales = blocks[i].scales;
-        const float* xb = x + i * QK_K;
-
-        int is = 0;
-        float block_sum = 0.0f;
-
-        for (int n_outer = 0; n_outer < QK_K; n_outer += 128) {
-            int shift = 0;
-            for (int j = 0; j < 4; ++j) {
-                uint8_t sc = scales[is++];
-                float dl = d * (sc & 0xF);
-                float ml = dmin * (sc >> 4);
-
-                for (int l = 0; l < 16; ++l) {
-                    int idx = n_outer + j * 32 + l;
-                    float w_val = dl * ((q[l] >> shift) & 3) - ml;
-                    block_sum += xb[idx] * w_val;
-                }
-
-                sc = scales[is++];
-                dl = d * (sc & 0xF);
-                ml = dmin * (sc >> 4);
-
-                for (int l = 0; l < 16; ++l) {
-                    int idx = n_outer + j * 32 + 16 + l;
-                    float w_val = dl * ((q[l + 16] >> shift) & 3) - ml;
-                    block_sum += xb[idx] * w_val;
-                }
-
-                shift += 2;
-            }
-            q += 32;
-        }
-        sum += block_sum;
-    }
-    return sum;
-}
-
-// Fused dot product for Q3_K
-static inline float vec_dot_q3_K(const float* x, const void* w, int n) {
-    const block_q3_K* blocks = (const block_q3_K*)w;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-
-    const uint32_t kmask1 = 0x03030303;
-    const uint32_t kmask2 = 0x0f0f0f0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d_all = fp16_to_fp32(blocks[i].d);
-        const uint8_t* q = blocks[i].qs;
-        const uint8_t* hm = blocks[i].hmask;
-        const float* xb = x + i * QK_K;
-
-        uint32_t aux[4];
-        const int8_t* scales = (const int8_t*)aux;
-        memcpy(aux, blocks[i].scales, 12);
-        uint32_t tmp = aux[2];
-        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
-        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-
-        int is = 0;
-        float block_sum = 0.0f;
-        uint8_t m = 1;
-
-        for (int n_outer = 0; n_outer < QK_K; n_outer += 128) {
-            int shift = 0;
-            for (int j = 0; j < 4; ++j) {
-                float dl = d_all * (scales[is++] - 32);
-                for (int l = 0; l < 16; ++l) {
-                    int idx = n_outer + j * 32 + l;
-                    int8_t w_val = ((q[l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
-                    block_sum += xb[idx] * dl * w_val;
-                }
-
-                dl = d_all * (scales[is++] - 32);
-                for (int l = 0; l < 16; ++l) {
-                    int idx = n_outer + j * 32 + 16 + l;
-                    int8_t w_val = ((q[l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4);
-                    block_sum += xb[idx] * dl * w_val;
-                }
-
-                shift += 2;
-                m <<= 1;
-            }
-            q += 32;
-        }
-        sum += block_sum;
-    }
-    return sum;
-}
-
-// Fused dot product for Q4_K
-static inline float vec_dot_q4_K(const float* x, const void* w, int n) {
-    const block_q4_K* blocks = (const block_q4_K*)w;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float dmin = fp16_to_fp32(blocks[i].dmin);
-        const uint8_t* q = blocks[i].qs;
-        const float* xb = x + i * QK_K;
-
-        int is = 0;
-        float block_sum = 0.0f;
-
-        for (int j = 0; j < QK_K; j += 64) {
-            uint8_t sc, m;
-            get_scale_min_k4(is + 0, blocks[i].scales, &sc, &m);
-            const float d1 = d * sc;
-            const float m1 = dmin * m;
-            get_scale_min_k4(is + 1, blocks[i].scales, &sc, &m);
-            const float d2 = d * sc;
-            const float m2 = dmin * m;
-
-            for (int l = 0; l < 32; ++l) {
-                float w_val = d1 * (q[l] & 0xF) - m1;
-                block_sum += xb[j + l] * w_val;
-            }
-            for (int l = 0; l < 32; ++l) {
-                float w_val = d2 * (q[l] >> 4) - m2;
-                block_sum += xb[j + 32 + l] * w_val;
-            }
-            q += 32;
-            is += 2;
-        }
-        sum += block_sum;
-    }
-    return sum;
-}
-
-// Fused dot product for Q5_K
-static inline float vec_dot_q5_K(const float* x, const void* w, int n) {
-    const block_q5_K* blocks = (const block_q5_K*)w;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const uint8_t* ql = blocks[i].qs;
-        const uint8_t* qh = blocks[i].qh;
-        const float d = fp16_to_fp32(blocks[i].d);
-        const float dmin = fp16_to_fp32(blocks[i].dmin);
-        const float* xb = x + i * QK_K;
-
-        int is = 0;
-        uint8_t u1 = 1, u2 = 2;
-        float block_sum = 0.0f;
-
-        for (int j = 0; j < QK_K; j += 64) {
-            uint8_t sc, m;
-            get_scale_min_k4(is + 0, blocks[i].scales, &sc, &m);
-            const float d1 = d * sc;
-            const float m1 = dmin * m;
-            get_scale_min_k4(is + 1, blocks[i].scales, &sc, &m);
-            const float d2 = d * sc;
-            const float m2 = dmin * m;
-
-            for (int l = 0; l < 32; ++l) {
-                float w_val = d1 * ((ql[l] & 0xF) + (qh[l] & u1 ? 16 : 0)) - m1;
-                block_sum += xb[j + l] * w_val;
-            }
-            for (int l = 0; l < 32; ++l) {
-                float w_val = d2 * ((ql[l] >> 4) + (qh[l] & u2 ? 16 : 0)) - m2;
-                block_sum += xb[j + 32 + l] * w_val;
-            }
-
-            ql += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
-        }
-        sum += block_sum;
-    }
-    return sum;
-}
-
-// Fused dot product for Q6_K
-static inline float vec_dot_q6_K(const float* x, const void* w, int n) {
-    const block_q6_K* blocks = (const block_q6_K*)w;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const uint8_t* ql = blocks[i].ql;
-        const uint8_t* qh = blocks[i].qh;
-        const int8_t* sc = blocks[i].scales;
-        const float* xb = x + i * QK_K;
-
-        float block_sum = 0.0f;
-
-        for (int n_outer = 0; n_outer < QK_K; n_outer += 128) {
-            for (int l = 0; l < 32; ++l) {
-                int is = l / 16;
-                const int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
-                const int8_t q2 = (int8_t)((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
-                const int8_t q3 = (int8_t)((ql[l +  0]  >> 4) | (((qh[l] >> 4) & 3) << 4)) - 32;
-                const int8_t q4 = (int8_t)((ql[l + 32]  >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
-
-                block_sum += xb[n_outer + l +  0] * d * sc[is + 0] * q1;
-                block_sum += xb[n_outer + l + 32] * d * sc[is + 2] * q2;
-                block_sum += xb[n_outer + l + 64] * d * sc[is + 4] * q3;
-                block_sum += xb[n_outer + l + 96] * d * sc[is + 6] * q4;
-            }
-            ql += 64;
-            qh += 32;
-            sc += 8;
-        }
-        sum += block_sum;
-    }
-    return sum;
-}
-
-// Fused dot product for IQ4_NL
-static inline float vec_dot_iq4_nl(const float* x, const void* w, int n) {
-    const block_iq4_nl* blocks = (const block_iq4_nl*)w;
-    int nb = n / QK4_NL;
-    float sum = 0.0f;
-
-    for (int i = 0; i < nb; i++) {
-        const float d = fp16_to_fp32(blocks[i].d);
-        const uint8_t* qs = blocks[i].qs;
-        const float* xb = x + i * QK4_NL;
-
-        float block_sum = 0.0f;
-        for (int j = 0; j < QK4_NL/2; ++j) {
-            block_sum += xb[j] * kvalues_iq4nl[qs[j] & 0xf];
-            block_sum += xb[j + QK4_NL/2] * kvalues_iq4nl[qs[j] >> 4];
-        }
-        sum += block_sum * d;
-    }
-    return sum;
-}
-
-// Fused dot product for F16
-static inline float vec_dot_f16(const float* x, const void* w, int n) {
-    const uint16_t* w16 = (const uint16_t*)w;
-    float sum = 0.0f;
-    for (int i = 0; i < n; i++) {
-        sum += x[i] * fp16_to_fp32(w16[i]);
-    }
-    return sum;
-}
-
-// Fused dot product for BF16
-static inline float vec_dot_bf16(const float* x, const void* w, int n) {
-    const uint16_t* w16 = (const uint16_t*)w;
-    float sum = 0.0f;
-    for (int i = 0; i < n; i++) {
-        sum += x[i] * bf16_to_fp32(w16[i]);
-    }
-    return sum;
-}
-
-// Fused dot product for F32 (reference)
-static inline float vec_dot_f32(const float* x, const void* w, int n) {
-    const float* wf = (const float*)w;
-    float sum = 0.0f;
-    for (int i = 0; i < n; i++) {
-        sum += x[i] * wf[i];
-    }
-    return sum;
-}
-
-// ----------------------------------------------------------------------------
-// Quantized input (Q8_0) dot products - integer arithmetic for faster matmul
-// Quantize input x to Q8_0 once, then use int8*int dot products per row
-
-// Global Q8_0 buffer for quantized input (allocated once, reused per matmul)
-static block_q8_0* q8_buf = NULL;
-
 // Per-thread dequantize buffer for 4-row matmul (4 * max_cols floats per thread)
 static float* deq_buf = NULL;
 static int deq_buf_stride = 0;
-
-// Quantize a float vector to Q8_0 format
-static void quantize_row_q8_0(const float* x, block_q8_0* y, int n) {
-    int nb = n / QK8_0;
-    for (int i = 0; i < nb; i++) {
-        const float* xb = x + i * QK8_0;
-        float amax = 0.0f;
-        for (int j = 0; j < QK8_0; j++) {
-            float v = xb[j] < 0 ? -xb[j] : xb[j];
-            if (v > amax) amax = v;
-        }
-        float d = amax / 127.0f;
-        float id = d > 0.0f ? 127.0f / amax : 0.0f;
-        y[i].d = fp32_to_fp16(d);
-        for (int j = 0; j < QK8_0; j++) {
-            float v = xb[j] * id;
-            int q = (int)roundf(v);
-            if (q > 127) q = 127;
-            if (q < -128) q = -128;
-            y[i].qs[j] = (int8_t)q;
-        }
-    }
-}
 
 // ----------------------------------------------------------------------------
 // Q8_0 KV Cache functions
@@ -1696,827 +655,22 @@ static void HOT_KERNEL accum_q8_0_cache(float* restrict out, const uint8_t* rest
     }
 }
 
-// Q8_0 input dot product for Q4_0 weights
-static inline float vec_dot_q4_0_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q4_0* y = (const block_q4_0*)vy;
-    int nb = n / QK4_0;
-    float sum = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dw = fp16_to_fp32(y[i].d);
-        float dx = fp16_to_fp32(xq[i].d);
-        const uint8_t* qs = y[i].qs;
-        const int8_t* xqs = xq[i].qs;
-        int isum = 0;
-        for (int j = 0; j < 16; j++) {
-            uint8_t qByte = qs[j];
-            isum += xqs[j] * ((qByte & 0x0F) - 8)
-                  + xqs[j + 16] * ((qByte >> 4) - 8);
-        }
-        sum += dw * dx * (float)isum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q4_1 weights
-static inline float vec_dot_q4_1_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q4_1* y = (const block_q4_1*)vy;
-    int nb = n / QK4_1;
-    float sum = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dw = fp16_to_fp32(y[i].d);
-        float mw = fp16_to_fp32(y[i].m);
-        float dx = fp16_to_fp32(xq[i].d);
-        const uint8_t* qs = y[i].qs;
-        const int8_t* xqs = xq[i].qs;
-        int isum = 0, xsum = 0;
-        for (int j = 0; j < 16; j++) {
-            uint8_t qByte = qs[j];
-            isum += xqs[j] * (qByte & 0x0F) + xqs[j + 16] * (qByte >> 4);
-            xsum += xqs[j] + xqs[j + 16];
-        }
-        sum += dw * dx * (float)isum + mw * dx * (float)xsum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q5_0 weights
-static inline float vec_dot_q5_0_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q5_0* y = (const block_q5_0*)vy;
-    int nb = n / QK5_0;
-    float sum = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dw = fp16_to_fp32(y[i].d);
-        float dx = fp16_to_fp32(xq[i].d);
-        uint32_t qh = y[i].qh[0] | ((uint32_t)y[i].qh[1] << 8)
-                     | ((uint32_t)y[i].qh[2] << 16) | ((uint32_t)y[i].qh[3] << 24);
-        const uint8_t* qs = y[i].qs;
-        const int8_t* xqs = xq[i].qs;
-        int isum = 0;
-        for (int j = 0; j < 16; j++) {
-            int xh_0 = ((qh >> j) & 1) << 4;
-            int xh_1 = ((qh >> (j + 16)) & 1) << 4;
-            uint8_t qByte = qs[j];
-            isum += xqs[j] * (((qByte & 0x0F) | xh_0) - 16)
-                  + xqs[j + 16] * (((qByte >> 4) | xh_1) - 16);
-        }
-        sum += dw * dx * (float)isum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q5_1 weights
-static inline float vec_dot_q5_1_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q5_1* y = (const block_q5_1*)vy;
-    int nb = n / QK5_1;
-    float sum = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dw = fp16_to_fp32(y[i].d);
-        float mw = fp16_to_fp32(y[i].m);
-        float dx = fp16_to_fp32(xq[i].d);
-        uint32_t qh = y[i].qh[0] | ((uint32_t)y[i].qh[1] << 8)
-                     | ((uint32_t)y[i].qh[2] << 16) | ((uint32_t)y[i].qh[3] << 24);
-        const uint8_t* qs = y[i].qs;
-        const int8_t* xqs = xq[i].qs;
-        int isum = 0, xsum = 0;
-        for (int j = 0; j < 16; j++) {
-            int xh_0 = ((qh >> j) & 1) << 4;
-            int xh_1 = ((qh >> (j + 16)) & 1) << 4;
-            uint8_t qByte = qs[j];
-            isum += xqs[j] * ((qByte & 0x0F) | xh_0)
-                  + xqs[j + 16] * ((qByte >> 4) | xh_1);
-            xsum += xqs[j] + xqs[j + 16];
-        }
-        sum += dw * dx * (float)isum + mw * dx * (float)xsum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q8_0 weights (int8 * int8)
-static inline float vec_dot_q8_0_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q8_0* y = (const block_q8_0*)vy;
-    int nb = n / QK8_0;
-    float sum = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dw = fp16_to_fp32(y[i].d);
-        float dx = fp16_to_fp32(xq[i].d);
-        const int8_t* wqs = y[i].qs;
-        const int8_t* xqs = xq[i].qs;
-        int isum = 0;
-        for (int j = 0; j < 32; j++) {
-            isum += xqs[j] * wqs[j];
-        }
-        sum += dw * dx * (float)isum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q2_K weights
-static inline float vec_dot_q2_K_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q2_K* y = (const block_q2_K*)vy;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-    int xq_idx = 0;
-    for (int i = 0; i < nb; i++) {
-        float d = fp16_to_fp32(y[i].d);
-        float dmin = fp16_to_fp32(y[i].dmin);
-        const uint8_t* q = y[i].qs;
-        int is = 0;
-        int q_idx = 0;
-        float blockSum = 0.0f;
-        for (int nOuter = 0; nOuter < 256; nOuter += 128) {
-            int shift = 0;
-            for (int j = 0; j < 4; j++) {
-                float dx = fp16_to_fp32(xq[xq_idx].d);
-                const int8_t* xqs = xq[xq_idx].qs;
-                uint8_t sc = y[i].scales[is++];
-                float dl = d * (sc & 0xF);
-                float ml = dmin * (sc >> 4);
-                int isum1 = 0, xsum1 = 0;
-                for (int l = 0; l < 16; l++) {
-                    isum1 += xqs[l] * ((q[q_idx + l] >> shift) & 3);
-                    xsum1 += xqs[l];
-                }
-                sc = y[i].scales[is++];
-                float dl2 = d * (sc & 0xF);
-                float ml2 = dmin * (sc >> 4);
-                int isum2 = 0, xsum2 = 0;
-                for (int l = 0; l < 16; l++) {
-                    isum2 += xqs[16 + l] * ((q[q_idx + 16 + l] >> shift) & 3);
-                    xsum2 += xqs[16 + l];
-                }
-                blockSum += dx * (dl * isum1 - ml * xsum1 + dl2 * isum2 - ml2 * xsum2);
-                shift += 2;
-                xq_idx++;
-            }
-            q_idx += 32;
-        }
-        sum += blockSum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q3_K weights
-static inline float vec_dot_q3_K_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q3_K* y = (const block_q3_K*)vy;
-    int nb = n / QK_K;
-    const uint32_t kmask1 = 0x03030303;
-    const uint32_t kmask2 = 0x0f0f0f0f;
-    float sum = 0.0f;
-    int xq_idx = 0;
-    for (int i = 0; i < nb; i++) {
-        float d_all = fp16_to_fp32(y[i].d);
-        const uint8_t* q = y[i].qs;
-        const uint8_t* hm = y[i].hmask;
-
-        uint32_t aux[4];
-        const int8_t* scales = (const int8_t*)aux;
-        memcpy(aux, y[i].scales, 12);
-        uint32_t tmp = aux[2];
-        aux[2] = ((aux[0] >> 4) & kmask2) | (((tmp >> 4) & kmask1) << 4);
-        aux[3] = ((aux[1] >> 4) & kmask2) | (((tmp >> 6) & kmask1) << 4);
-        aux[0] = (aux[0] & kmask2) | (((tmp >> 0) & kmask1) << 4);
-        aux[1] = (aux[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
-
-        int is = 0;
-        uint8_t m = 1;
-        int q_idx = 0;
-        float blockSum = 0.0f;
-        for (int nOuter = 0; nOuter < 256; nOuter += 128) {
-            int shift = 0;
-            for (int j = 0; j < 4; j++) {
-                float dx = fp16_to_fp32(xq[xq_idx].d);
-                const int8_t* xqs = xq[xq_idx].qs;
-                float dl = d_all * (scales[is++] - 32);
-                int isum1 = 0;
-                for (int l = 0; l < 16; l++) {
-                    int qv = ((q[q_idx + l] >> shift) & 3) - ((hm[l] & m) ? 0 : 4);
-                    isum1 += xqs[l] * qv;
-                }
-                float dl2 = d_all * (scales[is++] - 32);
-                int isum2 = 0;
-                for (int l = 0; l < 16; l++) {
-                    int qv = ((q[q_idx + l + 16] >> shift) & 3) - ((hm[l + 16] & m) ? 0 : 4);
-                    isum2 += xqs[16 + l] * qv;
-                }
-                blockSum += dx * (dl * isum1 + dl2 * isum2);
-                shift += 2;
-                m <<= 1;
-                xq_idx++;
-            }
-            q_idx += 32;
-        }
-        sum += blockSum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q4_K weights
-static inline float vec_dot_q4_K_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q4_K* y = (const block_q4_K*)vy;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-    int xq_idx = 0;
-    for (int i = 0; i < nb; i++) {
-        float d = fp16_to_fp32(y[i].d);
-        float dmin = fp16_to_fp32(y[i].dmin);
-        const uint8_t* q = y[i].qs;
-        int is = 0;
-        float blockSum = 0.0f;
-        for (int j = 0; j < QK_K; j += 64) {
-            uint8_t sc, m_val;
-            get_scale_min_k4(is + 0, y[i].scales, &sc, &m_val);
-            float d1 = d * sc;
-            float dm1 = dmin * m_val;
-            get_scale_min_k4(is + 1, y[i].scales, &sc, &m_val);
-            float d2 = d * sc;
-            float dm2 = dmin * m_val;
-
-            float dx0 = fp16_to_fp32(xq[xq_idx].d);
-            const int8_t* xqs0 = xq[xq_idx].qs;
-            float dx1 = fp16_to_fp32(xq[xq_idx + 1].d);
-            const int8_t* xqs1 = xq[xq_idx + 1].qs;
-            int isum0 = 0, xsum0 = 0, isum1 = 0, xsum1 = 0;
-            for (int l = 0; l < 32; l++) {
-                uint8_t qByte = q[l];
-                isum0 += xqs0[l] * (qByte & 0xF);
-                xsum0 += xqs0[l];
-                isum1 += xqs1[l] * (qByte >> 4);
-                xsum1 += xqs1[l];
-            }
-            blockSum += d1 * dx0 * isum0 - dm1 * dx0 * xsum0
-                      + d2 * dx1 * isum1 - dm2 * dx1 * xsum1;
-            q += 32;
-            is += 2;
-            xq_idx += 2;
-        }
-        sum += blockSum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q5_K weights
-static inline float vec_dot_q5_K_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q5_K* y = (const block_q5_K*)vy;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-    int xq_idx = 0;
-    for (int i = 0; i < nb; i++) {
-        float d = fp16_to_fp32(y[i].d);
-        float dmin = fp16_to_fp32(y[i].dmin);
-        const uint8_t* ql = y[i].qs;
-        const uint8_t* qh = y[i].qh;
-        int is = 0;
-        uint8_t u1 = 1, u2 = 2;
-        int ql_idx = 0;
-        float blockSum = 0.0f;
-        for (int j = 0; j < QK_K; j += 64) {
-            uint8_t sc, m_val;
-            get_scale_min_k4(is + 0, y[i].scales, &sc, &m_val);
-            float d1 = d * sc;
-            float m1 = dmin * m_val;
-            get_scale_min_k4(is + 1, y[i].scales, &sc, &m_val);
-            float d2 = d * sc;
-            float m2 = dmin * m_val;
-
-            float dx0 = fp16_to_fp32(xq[xq_idx].d);
-            const int8_t* xqs0 = xq[xq_idx].qs;
-            float dx1 = fp16_to_fp32(xq[xq_idx + 1].d);
-            const int8_t* xqs1 = xq[xq_idx + 1].qs;
-            int isum0 = 0, xsum0 = 0, isum1 = 0, xsum1 = 0;
-            for (int l = 0; l < 32; l++) {
-                int qw_lo = (ql[ql_idx + l] & 0xF) + ((qh[l] & u1) ? 16 : 0);
-                int qw_hi = (ql[ql_idx + l] >> 4) + ((qh[l] & u2) ? 16 : 0);
-                isum0 += xqs0[l] * qw_lo;
-                xsum0 += xqs0[l];
-                isum1 += xqs1[l] * qw_hi;
-                xsum1 += xqs1[l];
-            }
-            blockSum += d1 * dx0 * isum0 - m1 * dx0 * xsum0
-                      + d2 * dx1 * isum1 - m2 * dx1 * xsum1;
-            ql_idx += 32;
-            is += 2;
-            u1 <<= 2;
-            u2 <<= 2;
-            xq_idx += 2;
-        }
-        sum += blockSum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for Q6_K weights
-static inline float vec_dot_q6_K_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_q6_K* y = (const block_q6_K*)vy;
-    int nb = n / QK_K;
-    float sum = 0.0f;
-    int xq_idx = 0;
-    for (int i = 0; i < nb; i++) {
-        float d = fp16_to_fp32(y[i].d);
-        const uint8_t* ql = y[i].ql;
-        const uint8_t* qh = y[i].qh;
-        const int8_t* sc = y[i].scales;
-        float blockSum = 0.0f;
-        for (int nOuter = 0; nOuter < 256; nOuter += 128) {
-            int sc_base = (nOuter >> 7) * 8;
-            int ql_base = nOuter >> 1;
-            int qh_base = nOuter >> 2;
-            float dx0 = fp16_to_fp32(xq[xq_idx].d);
-            const int8_t* xqs0 = xq[xq_idx].qs;
-            float dx1 = fp16_to_fp32(xq[xq_idx + 1].d);
-            const int8_t* xqs1 = xq[xq_idx + 1].qs;
-            float dx2 = fp16_to_fp32(xq[xq_idx + 2].d);
-            const int8_t* xqs2 = xq[xq_idx + 2].qs;
-            float dx3 = fp16_to_fp32(xq[xq_idx + 3].d);
-            const int8_t* xqs3 = xq[xq_idx + 3].qs;
-            float ds0 = d * sc[sc_base + 0], ds1 = d * sc[sc_base + 1];
-            float ds2 = d * sc[sc_base + 2], ds3 = d * sc[sc_base + 3];
-            float ds4 = d * sc[sc_base + 4], ds5 = d * sc[sc_base + 5];
-            float ds6 = d * sc[sc_base + 6], ds7 = d * sc[sc_base + 7];
-            int isum0a = 0, isum1a = 0, isum2a = 0, isum3a = 0;
-            for (int l = 0; l < 16; l++) {
-                int q1 = ((ql[ql_base + l] & 0xF) | (((qh[qh_base + l] >> 0) & 3) << 4)) - 32;
-                int q2 = ((ql[ql_base + l + 32] & 0xF) | (((qh[qh_base + l] >> 2) & 3) << 4)) - 32;
-                int q3 = ((ql[ql_base + l] >> 4) | (((qh[qh_base + l] >> 4) & 3) << 4)) - 32;
-                int q4 = ((ql[ql_base + l + 32] >> 4) | (((qh[qh_base + l] >> 6) & 3) << 4)) - 32;
-                isum0a += xqs0[l] * q1;
-                isum1a += xqs1[l] * q2;
-                isum2a += xqs2[l] * q3;
-                isum3a += xqs3[l] * q4;
-            }
-            int isum0b = 0, isum1b = 0, isum2b = 0, isum3b = 0;
-            for (int l = 16; l < 32; l++) {
-                int q1 = ((ql[ql_base + l] & 0xF) | (((qh[qh_base + l] >> 0) & 3) << 4)) - 32;
-                int q2 = ((ql[ql_base + l + 32] & 0xF) | (((qh[qh_base + l] >> 2) & 3) << 4)) - 32;
-                int q3 = ((ql[ql_base + l] >> 4) | (((qh[qh_base + l] >> 4) & 3) << 4)) - 32;
-                int q4 = ((ql[ql_base + l + 32] >> 4) | (((qh[qh_base + l] >> 6) & 3) << 4)) - 32;
-                isum0b += xqs0[l] * q1;
-                isum1b += xqs1[l] * q2;
-                isum2b += xqs2[l] * q3;
-                isum3b += xqs3[l] * q4;
-            }
-            blockSum += dx0 * (ds0 * isum0a + ds1 * isum0b)
-                      + dx1 * (ds2 * isum1a + ds3 * isum1b)
-                      + dx2 * (ds4 * isum2a + ds5 * isum2b)
-                      + dx3 * (ds6 * isum3a + ds7 * isum3b);
-            xq_idx += 4;
-        }
-        sum += blockSum;
-    }
-    return sum;
-}
-
-// Q8_0 input dot product for IQ4_NL weights
-static inline float vec_dot_iq4_nl_q8_0(const block_q8_0* xq, const void* vy, int n) {
-    const block_iq4_nl* y = (const block_iq4_nl*)vy;
-    int nb = n / QK4_NL;
-    float sum = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dw = fp16_to_fp32(y[i].d);
-        float dx = fp16_to_fp32(xq[i].d);
-        const uint8_t* qs = y[i].qs;
-        const int8_t* xqs = xq[i].qs;
-        int isum = 0;
-        for (int j = 0; j < 16; j++) {
-            uint8_t qByte = qs[j];
-            isum += xqs[j] * kvalues_iq4nl[qByte & 0xF]
-                  + xqs[j + 16] * kvalues_iq4nl[qByte >> 4];
-        }
-        sum += dw * dx * (float)isum;
-    }
-    return sum;
-}
-
-// Function pointer type for Q8_0 input dot products
-typedef float (*vec_dot_q8_func)(const block_q8_0*, const void*, int);
-
-// Get the appropriate Q8_0 input dot function for a quantization type
-// Returns NULL for types that don't benefit from Q8_0 input (F16, BF16, F32)
-static inline vec_dot_q8_func get_vec_dot_q8_func(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q4_0:  return vec_dot_q4_0_q8_0;
-        case GGML_TYPE_Q4_1:  return vec_dot_q4_1_q8_0;
-        case GGML_TYPE_Q5_0:  return vec_dot_q5_0_q8_0;
-        case GGML_TYPE_Q5_1:  return vec_dot_q5_1_q8_0;
-        case GGML_TYPE_Q8_0:  return vec_dot_q8_0_q8_0;
-        case GGML_TYPE_Q2_K:  return vec_dot_q2_K_q8_0;
-        case GGML_TYPE_Q3_K:  return vec_dot_q3_K_q8_0;
-        case GGML_TYPE_Q4_K:  return vec_dot_q4_K_q8_0;
-        case GGML_TYPE_Q5_K:  return vec_dot_q5_K_q8_0;
-        case GGML_TYPE_Q6_K:  return vec_dot_q6_K_q8_0;
-        case GGML_TYPE_IQ4_NL: return vec_dot_iq4_nl_q8_0;
-        default:              return NULL;
-    }
-}
-
-// Function pointer type for vec_dot functions
-typedef float (*vec_dot_func)(const float*, const void*, int);
-
-// Get the appropriate vec_dot function for a quantization type
-static inline vec_dot_func get_vec_dot_func(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q4_0:  return vec_dot_q4_0;
-        case GGML_TYPE_Q4_1:  return vec_dot_q4_1;
-        case GGML_TYPE_Q5_0:  return vec_dot_q5_0;
-        case GGML_TYPE_Q5_1:  return vec_dot_q5_1;
-        case GGML_TYPE_Q8_0:  return vec_dot_q8_0;
-        case GGML_TYPE_Q2_K:  return vec_dot_q2_K;
-        case GGML_TYPE_Q3_K:  return vec_dot_q3_K;
-        case GGML_TYPE_Q4_K:  return vec_dot_q4_K;
-        case GGML_TYPE_Q5_K:  return vec_dot_q5_K;
-        case GGML_TYPE_Q6_K:  return vec_dot_q6_K;
-        case GGML_TYPE_IQ4_NL: return vec_dot_iq4_nl;
-        case GGML_TYPE_F16:   return vec_dot_f16;
-        case GGML_TYPE_BF16:
-        case GGML_TYPE_BF16_ALT: return vec_dot_bf16;
-        case GGML_TYPE_F32:   return vec_dot_f32;
-        default:              return NULL;
-    }
-}
-
-// Get the appropriate dequantize-row function for a quantization type
-// Returns NULL for types that don't have row dequantizers (Q4_0, Q5_0, IQ4_NL, F16, etc.)
-static inline deq_row_func get_deq_row_func(enum ggml_type type) {
-    switch (type) {
-        case GGML_TYPE_Q8_0: return dequantize_row_q8_0;
-        case GGML_TYPE_Q2_K: return dequantize_row_q2_K;
-        case GGML_TYPE_Q3_K: return dequantize_row_q3_K;
-        case GGML_TYPE_Q4_K: return dequantize_row_q4_K;
-        case GGML_TYPE_Q5_K: return dequantize_row_q5_K;
-        case GGML_TYPE_Q6_K: return dequantize_row_q6_K;
-        default:             return NULL;
-    }
-}
-
-// Get row size in bytes for a quantized type
-static inline size_t get_row_size(int n_cols, enum ggml_type type) {
-    int block_size = get_block_size(type);
-    size_t type_size = get_type_size(type);
-    return (n_cols / block_size) * type_size;
-}
-
-// Forward declarations for optimized matmul variants (defined after matmul_quantized)
-void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw);
-void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* qw,
-                           int batch_size, int in_stride, int out_stride);
-void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw);
-static void matmul_deq_16row(float* xout, const float* x, const QuantizedTensor* qw);
-
 // ---------------------------------------------------------------------------
-// Block-32 formats with Q8_0 activations (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL)
-//
-// The per-row vec_dot_*_q8_0 kernels unpack the nibbles of a weight row every
-// time they run; in the batched prefill that happened once per token for every
-// row. The kernels below unpack a group of 4 rows once into the per-thread
-// deq_buf (the int8 weights first, then the per-block scales and mins as
-// floats) and run the dot products from there. The integer block sums are
-// exact, and the scale products are applied per block with the very same
-// expressions and in the same order as the per-row kernels, so the results are
-// bit-identical to them.
-
-typedef void (*unpack_b32_func)(const void* src, int8_t* restrict w8,
-                                float* restrict dsc, float* restrict msc, int nb);
-
-static void unpack_row_q4_0(const void* src, int8_t* restrict w8,
-                            float* restrict dsc, float* restrict msc, int nb) {
-    const block_q4_0* y = (const block_q4_0*)src;
-    (void)msc;
-    for (int i = 0; i < nb; i++) {
-        dsc[i] = fp16_to_fp32(y[i].d);
-        const uint8_t* restrict qs = y[i].qs;
-        int8_t* restrict o = w8 + i * 32;
-        for (int j = 0; j < 16; j++) {
-            o[j] = (int8_t)((qs[j] & 0x0F) - 8);
-            o[j + 16] = (int8_t)((qs[j] >> 4) - 8);
-        }
-    }
-}
-
-static void unpack_row_q4_1(const void* src, int8_t* restrict w8,
-                            float* restrict dsc, float* restrict msc, int nb) {
-    const block_q4_1* y = (const block_q4_1*)src;
-    for (int i = 0; i < nb; i++) {
-        dsc[i] = fp16_to_fp32(y[i].d);
-        msc[i] = fp16_to_fp32(y[i].m);
-        const uint8_t* restrict qs = y[i].qs;
-        int8_t* restrict o = w8 + i * 32;
-        for (int j = 0; j < 16; j++) {
-            o[j] = (int8_t)(qs[j] & 0x0F);
-            o[j + 16] = (int8_t)(qs[j] >> 4);
-        }
-    }
-}
-
-// Bit j of the 32-bit qh word of Q5_0/Q5_1 lives in byte j >> 3, bit j & 7
-static const uint8_t kbit_b32[16] = {1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128};
-
-static void unpack_row_q5_0(const void* src, int8_t* restrict w8,
-                            float* restrict dsc, float* restrict msc, int nb) {
-    const block_q5_0* y = (const block_q5_0*)src;
-    (void)msc;
-    for (int i = 0; i < nb; i++) {
-        dsc[i] = fp16_to_fp32(y[i].d);
-        const uint8_t* restrict qh = y[i].qh;
-        const uint8_t* restrict qs = y[i].qs;
-        int8_t* restrict o = w8 + i * 32;
-        for (int j = 0; j < 16; j++) {
-            const uint8_t h0 = qh[j >> 3];
-            const uint8_t h1 = qh[2 + (j >> 3)];
-            o[j] = (int8_t)(((qs[j] & 0x0F) | ((h0 & kbit_b32[j]) ? 16 : 0)) - 16);
-            o[j + 16] = (int8_t)(((qs[j] >> 4) | ((h1 & kbit_b32[j]) ? 16 : 0)) - 16);
-        }
-    }
-}
-
-static void unpack_row_q5_1(const void* src, int8_t* restrict w8,
-                            float* restrict dsc, float* restrict msc, int nb) {
-    const block_q5_1* y = (const block_q5_1*)src;
-    for (int i = 0; i < nb; i++) {
-        dsc[i] = fp16_to_fp32(y[i].d);
-        msc[i] = fp16_to_fp32(y[i].m);
-        const uint8_t* restrict qh = y[i].qh;
-        const uint8_t* restrict qs = y[i].qs;
-        int8_t* restrict o = w8 + i * 32;
-        for (int j = 0; j < 16; j++) {
-            const uint8_t h0 = qh[j >> 3];
-            const uint8_t h1 = qh[2 + (j >> 3)];
-            o[j] = (int8_t)((qs[j] & 0x0F) | ((h0 & kbit_b32[j]) ? 16 : 0));
-            o[j + 16] = (int8_t)((qs[j] >> 4) | ((h1 & kbit_b32[j]) ? 16 : 0));
-        }
-    }
-}
-
-static void unpack_row_iq4_nl(const void* src, int8_t* restrict w8,
-                              float* restrict dsc, float* restrict msc, int nb) {
-    const block_iq4_nl* y = (const block_iq4_nl*)src;
-    (void)msc;
-    for (int i = 0; i < nb; i++) {
-        dsc[i] = fp16_to_fp32(y[i].d);
-        const uint8_t* restrict qs = y[i].qs;
-        int8_t* restrict o = w8 + i * 32;
-        for (int j = 0; j < 16; j++) {
-            o[j] = kvalues_iq4nl[qs[j] & 0xF];
-            o[j + 16] = kvalues_iq4nl[qs[j] >> 4];
-        }
-    }
-}
-
-// Unpacker for the block-32 formats (NULL for every other type); has_min tells
-// whether the format carries a per-block min (Q4_1, Q5_1).
-static inline unpack_b32_func get_unpack_b32_func(enum ggml_type type, int* has_min) {
-    *has_min = 0;
-    switch (type) {
-        case GGML_TYPE_Q4_0:   return unpack_row_q4_0;
-        case GGML_TYPE_Q4_1:   *has_min = 1; return unpack_row_q4_1;
-        case GGML_TYPE_Q5_0:   return unpack_row_q5_0;
-        case GGML_TYPE_Q5_1:   *has_min = 1; return unpack_row_q5_1;
-        case GGML_TYPE_IQ4_NL: return unpack_row_iq4_nl;
-        default:               return NULL;
-    }
-}
-
-// Per-block sums of a Q8_0 activation row (the xsum term of the min formats).
-static void block_sums_q8_0(const block_q8_0* restrict xq, int32_t* restrict xs, int nb) {
-    for (int i = 0; i < nb; i++) {
-        const int8_t* restrict q = xq[i].qs;
-        int sum = 0;
-        for (int k = 0; k < 32; k++) {
-            sum += q[k];
-        }
-        xs[i] = sum;
-    }
-}
-
-// 4 unpacked rows (int8 weights w8 with row stride n, per-block scales dsc)
-// against one Q8_0 activation row: out[0..3] = the 4 dot products.
-// Per row and block this is exactly vec_dot_*_q8_0: an exact integer block
-// sum, then sum += dw * dx * (float)isum.
-static void dot4_b32_q8_0(const int8_t* restrict w8, int n, const float* restrict dsc,
-                          const block_q8_0* restrict xq, int nb, float* restrict out) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dx = fp16_to_fp32(xq[i].d);
-        const int8_t* restrict x8 = xq[i].qs;
-        const int8_t* restrict w0 = w8 + i * 32;
-        const int8_t* restrict w1 = w0 + n;
-        const int8_t* restrict w2 = w0 + 2 * n;
-        const int8_t* restrict w3 = w0 + 3 * n;
-        int i0 = 0, i1 = 0, i2 = 0, i3 = 0;
-        for (int k = 0; k < 32; k++) {
-            int xk = x8[k];
-            i0 += w0[k] * xk;
-            i1 += w1[k] * xk;
-            i2 += w2[k] * xk;
-            i3 += w3[k] * xk;
-        }
-        s0 += dsc[i] * dx * (float)i0;
-        s1 += dsc[nb + i] * dx * (float)i1;
-        s2 += dsc[2 * nb + i] * dx * (float)i2;
-        s3 += dsc[3 * nb + i] * dx * (float)i3;
-    }
-    out[0] = s0;
-    out[1] = s1;
-    out[2] = s2;
-    out[3] = s3;
-}
-
-// Same for the formats with a per-block min (Q4_1, Q5_1): the block term is
-// sum += dw * dx * (float)isum + mw * dx * (float)xsum, like vec_dot_q4_1_q8_0.
-static void dot4_b32_q8_0_min(const int8_t* restrict w8, int n, const float* restrict dsc,
-                              const float* restrict msc, const block_q8_0* restrict xq,
-                              const int32_t* restrict xs, int nb, float* restrict out) {
-    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
-    for (int i = 0; i < nb; i++) {
-        float dx = fp16_to_fp32(xq[i].d);
-        const int8_t* restrict x8 = xq[i].qs;
-        const int8_t* restrict w0 = w8 + i * 32;
-        const int8_t* restrict w1 = w0 + n;
-        const int8_t* restrict w2 = w0 + 2 * n;
-        const int8_t* restrict w3 = w0 + 3 * n;
-        int i0 = 0, i1 = 0, i2 = 0, i3 = 0;
-        for (int k = 0; k < 32; k++) {
-            int xk = x8[k];
-            i0 += w0[k] * xk;
-            i1 += w1[k] * xk;
-            i2 += w2[k] * xk;
-            i3 += w3[k] * xk;
-        }
-        float xsum = (float)xs[i];
-        s0 += dsc[i] * dx * (float)i0 + msc[i] * dx * xsum;
-        s1 += dsc[nb + i] * dx * (float)i1 + msc[nb + i] * dx * xsum;
-        s2 += dsc[2 * nb + i] * dx * (float)i2 + msc[2 * nb + i] * dx * xsum;
-        s3 += dsc[3 * nb + i] * dx * (float)i3 + msc[3 * nb + i] * dx * xsum;
-    }
-    out[0] = s0;
-    out[1] = s1;
-    out[2] = s2;
-    out[3] = s3;
-}
-
-// Scratch layout inside a thread's deq_buf region (4 * max_input floats):
-//   [0, n)              int8 weights of the 4 rows (4 * n bytes)
-//   [n, n + 4 * nb)     per-block scales of the 4 rows
-//   [n + 4 * nb, ...)   per-block mins of the 4 rows (min formats)
-// which ends below n + n / 4 floats, and the per-token block sums of the
-// activations, shared by all threads, live in the upper half of thread 0's
-// region (at most PREFILL_BATCH_SIZE * nb <= n ints), so nothing overlaps.
-
-// Block-32 matmul for one Q8_0-quantized activation row, 4 weight rows per pass.
-static void HOT_KERNEL matmul_b32_q8_0(float* xout, const QuantizedTensor* qw, const block_q8_0* xq,
-                            unpack_b32_func unpack, int has_min) {
-    int d = qw->rows;
-    int n = qw->cols;
-    int nb = n / 32;
-    size_t row_size = qw->row_size;
-    const char* data = (const char*)qw->data;
-    int32_t* xs = (int32_t*)(deq_buf + deq_buf_stride / 2);
-    if (has_min) {
-        block_sums_q8_0(xq, xs, nb);
-    }
-
-    int ngroups = d / 4;
-    int g;
-    #pragma omp parallel for private(g)
-    for (g = 0; g < ngroups; g++) {
-        int i = g * 4;
-        float* region = deq_buf + omp_get_thread_num() * deq_buf_stride;
-        int8_t* w8 = (int8_t*)region;
-        float* dsc = region + n;
-        float* msc = dsc + 4 * nb;
-        for (int r = 0; r < 4; r++) {
-            unpack(data + (size_t)(i + r) * row_size, w8 + r * n, dsc + r * nb, msc + r * nb, nb);
-        }
-        if (has_min) {
-            dot4_b32_q8_0_min(w8, n, dsc, msc, xq, xs, nb, xout + i);
-        } else {
-            dot4_b32_q8_0(w8, n, dsc, xq, nb, xout + i);
-        }
-    }
-
-    cached_q8_func q8_func = qw->q8_func;
-    for (int r = ngroups * 4; r < d; r++) {
-        xout[r] = q8_func(xq, data + (size_t)r * row_size, n);
-    }
-}
-
-// Batched block-32 matmul: every 4-row group is unpacked once and multiplied
-// with all the quantized activation rows of the batch.
-static void HOT_KERNEL matmul_b32_q8_0_batch(float* xout, const QuantizedTensor* qw, int batch_size, int out_stride,
-                                  const block_q8_0* q8_bufs, int q8_stride,
-                                  unpack_b32_func unpack, int has_min) {
-    int d = qw->rows;
-    int n = qw->cols;
-    int nb = n / 32;
-    size_t row_size = qw->row_size;
-    const char* data = (const char*)qw->data;
-    int32_t* xs = (int32_t*)(deq_buf + deq_buf_stride / 2);
-    if (has_min) {
-        for (int b = 0; b < batch_size; b++) {
-            block_sums_q8_0(q8_bufs + b * q8_stride, xs + b * nb, nb);
-        }
-    }
-
-    int ngroups = d / 4;
-    int g;
-    #pragma omp parallel for private(g)
-    for (g = 0; g < ngroups; g++) {
-        int i = g * 4;
-        float* region = deq_buf + omp_get_thread_num() * deq_buf_stride;
-        int8_t* w8 = (int8_t*)region;
-        float* dsc = region + n;
-        float* msc = dsc + 4 * nb;
-        for (int r = 0; r < 4; r++) {
-            unpack(data + (size_t)(i + r) * row_size, w8 + r * n, dsc + r * nb, msc + r * nb, nb);
-        }
-        if (has_min) {
-            for (int b = 0; b < batch_size; b++) {
-                dot4_b32_q8_0_min(w8, n, dsc, msc, q8_bufs + b * q8_stride, xs + b * nb, nb,
-                                  xout + b * out_stride + i);
-            }
-        } else {
-            for (int b = 0; b < batch_size; b++) {
-                dot4_b32_q8_0(w8, n, dsc, q8_bufs + b * q8_stride, nb, xout + b * out_stride + i);
-            }
-        }
-    }
-
-    cached_q8_func q8_func = qw->q8_func;
-    for (int r = ngroups * 4; r < d; r++) {
-        const void* row = data + (size_t)r * row_size;
-        for (int b = 0; b < batch_size; b++) {
-            xout[b * out_stride + r] = q8_func(q8_bufs + b * q8_stride, row, n);
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Interleaved-row matmul kernels (every format with a row dequantizer or a
-// float conversion)
+// Q8_0 matmul kernels
 //
 // The weight rows are turned into floats four at a time, interleaved by row
 // (dst[4 * j + r] = row r, column j), so the running sums of four rows sit in
 // one vector register and advance together, one column per step. Every sum is
-// the sequential one, in column order, of the kernels this replaces:
-//  - Q8_0 and the K-quants ("fused"): sum += w * x as a single expression, the
-//    multiply-add of the dequantize-then-dot kernels below;
-//  - F16, BF16 and F32 ("split"): the product is rounded first and then added,
-//    which is what the per-row dot products (vec_dot_f16 and friends) compile
-//    to when the row length is a multiple of 4; tensors with any other row
-//    length keep using them.
-// Rows left over after the groups go through the previous kernels.
+// sequential, in column order. Rows left over after the groups go through
+// the matmul_deq_* kernels.
 
-// AArch64 has the half -> single conversion as an instruction, four values at
-// a time once the loop is vectorized. It gives the same floats as fp16_table
-// for every input except that a signaling NaN comes out quiet.
-#if defined(__aarch64__) && defined(__GNUC__)
-typedef __fp16 fp16_elem;
-#define FP16_ELEM_TO_FP32(v) ((float)(v))
-#else
-typedef uint16_t fp16_elem;
-#define FP16_ELEM_TO_FP32(v) fp16_to_fp32(v)
-#endif
-
-static void HOT_KERNEL rows4_f16(const void* src, size_t row_size, float* restrict dst, int k) {
-    const fp16_elem* restrict r0 = (const fp16_elem*)src;
-    const fp16_elem* restrict r1 = (const fp16_elem*)((const char*)src + row_size);
-    const fp16_elem* restrict r2 = (const fp16_elem*)((const char*)src + 2 * row_size);
-    const fp16_elem* restrict r3 = (const fp16_elem*)((const char*)src + 3 * row_size);
-    for (int j = 0; j < k; j++) {
-        dst[4 * j] = FP16_ELEM_TO_FP32(r0[j]);
-        dst[4 * j + 1] = FP16_ELEM_TO_FP32(r1[j]);
-        dst[4 * j + 2] = FP16_ELEM_TO_FP32(r2[j]);
-        dst[4 * j + 3] = FP16_ELEM_TO_FP32(r3[j]);
-    }
-}
-
-static void HOT_KERNEL rows4_bf16(const void* src, size_t row_size, float* restrict dst, int k) {
-    const uint16_t* restrict r0 = (const uint16_t*)src;
-    const uint16_t* restrict r1 = (const uint16_t*)((const char*)src + row_size);
-    const uint16_t* restrict r2 = (const uint16_t*)((const char*)src + 2 * row_size);
-    const uint16_t* restrict r3 = (const uint16_t*)((const char*)src + 3 * row_size);
-    for (int j = 0; j < k; j++) {
-        dst[4 * j] = bf16_to_fp32(r0[j]);
-        dst[4 * j + 1] = bf16_to_fp32(r1[j]);
-        dst[4 * j + 2] = bf16_to_fp32(r2[j]);
-        dst[4 * j + 3] = bf16_to_fp32(r3[j]);
-    }
-}
-
-static void HOT_KERNEL rows4_f32(const void* src, size_t row_size, float* restrict dst, int k) {
-    const float* restrict r0 = (const float*)src;
-    const float* restrict r1 = (const float*)((const char*)src + row_size);
-    const float* restrict r2 = (const float*)((const char*)src + 2 * row_size);
-    const float* restrict r3 = (const float*)((const char*)src + 3 * row_size);
-    for (int j = 0; j < k; j++) {
-        dst[4 * j] = r0[j];
-        dst[4 * j + 1] = r1[j];
-        dst[4 * j + 2] = r2[j];
-        dst[4 * j + 3] = r3[j];
-    }
-}
+static void matmul_deq_16row(float* xout, const float* x, const QuantizedTensor* qw);
+static void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw);
+static void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* qw,
+                                  int batch_size, int in_stride, int out_stride);
 
 // 4 rows of Q8_0 blocks (k a multiple of 32) -> interleaved floats, the same
-// (float)q * d per element as dequantize_row_q8_0, without the per-row float
-// pass of rows4_convert
+// (float)q * d per element as dequantize_row_q8_0
 static void HOT_KERNEL rows4_q8_0(const void* src, size_t row_size, float* restrict dst, int k) {
     const block_q8_0* restrict b0 = (const block_q8_0*)src;
     const block_q8_0* restrict b1 = (const block_q8_0*)((const char*)src + row_size);
@@ -2542,255 +696,23 @@ static void HOT_KERNEL rows4_q8_0(const void* src, size_t row_size, float* restr
     }
 }
 
-// 4 rows of a Q2_K / Q4_K block -> interleaved floats: the per-element
-// expressions of the row dequantizers above, one row per lane of 4, written
-// straight into the interleaved layout (no per-row float pass). Each inner loop
-// stores one group of 4 streams, which the compiler turns into interleaved
-// vector stores. (Q3_K, Q5_K and Q6_K read two sources per weight and spill
-// registers in this form, so they keep the row dequantizers.)
-#define ROWS4_K_HEAD(BLOCK) \
-    const BLOCK* b[4]; \
-    for (int r = 0; r < 4; r++) b[r] = (const BLOCK*)((const char*)src + r * row_size); \
-    int nb = k / QK_K;
-
-static void HOT_KERNEL rows4_q4_K(const void* src, size_t row_size, float* restrict dst, int k) {
-    ROWS4_K_HEAD(block_q4_K)
-    for (int i = 0; i < nb; i++) {
-        float d[4], dmin[4];
-        const uint8_t* q[4];
-        for (int r = 0; r < 4; r++) {
-            d[r] = fp16_to_fp32(b[r][i].d);
-            dmin[r] = fp16_to_fp32(b[r][i].dmin);
-            q[r] = b[r][i].qs;
-        }
-        float* restrict out = dst + i * (4 * QK_K);
-        int is = 0;
-        for (int j = 0; j < QK_K; j += 64) {
-            float d1[4], m1[4], d2[4], m2[4];
-            for (int r = 0; r < 4; r++) {
-                uint8_t sc, m;
-                get_scale_min_k4(is + 0, b[r][i].scales, &sc, &m);
-                d1[r] = d[r] * sc;
-                m1[r] = dmin[r] * m;
-                get_scale_min_k4(is + 1, b[r][i].scales, &sc, &m);
-                d2[r] = d[r] * sc;
-                m2[r] = dmin[r] * m;
-            }
-            const uint8_t* restrict q0 = q[0];
-            const uint8_t* restrict q1 = q[1];
-            const uint8_t* restrict q2 = q[2];
-            const uint8_t* restrict q3 = q[3];
-            float* restrict lo = out;
-            float* restrict hi = out + 4 * 32;
-            for (int l = 0; l < 32; ++l) {
-                lo[4 * l]     = d1[0] * (q0[l] & 0xF) - m1[0];
-                lo[4 * l + 1] = d1[1] * (q1[l] & 0xF) - m1[1];
-                lo[4 * l + 2] = d1[2] * (q2[l] & 0xF) - m1[2];
-                lo[4 * l + 3] = d1[3] * (q3[l] & 0xF) - m1[3];
-            }
-            for (int l = 0; l < 32; ++l) {
-                hi[4 * l]     = d2[0] * (q0[l] >> 4) - m2[0];
-                hi[4 * l + 1] = d2[1] * (q1[l] >> 4) - m2[1];
-                hi[4 * l + 2] = d2[2] * (q2[l] >> 4) - m2[2];
-                hi[4 * l + 3] = d2[3] * (q3[l] >> 4) - m2[3];
-            }
-            out += 4 * 64;
-            for (int r = 0; r < 4; r++) q[r] += 32;
-            is += 2;
-        }
-    }
-}
-
-// 32 Q2_K values of 4 rows at one 2-bit position (see dequantize_q2_K_32)
-static inline void rows4_q2_K_32(float* restrict out, const uint8_t* const* q, int shift,
-                                 const float* dl1, const float* ml1, const float* dl2, const float* ml2) {
-    const uint8_t* restrict q0 = q[0];
-    const uint8_t* restrict q1 = q[1];
-    const uint8_t* restrict q2 = q[2];
-    const uint8_t* restrict q3 = q[3];
-    float* restrict hi = out + 4 * 16;
-    for (int l = 0; l < 16; ++l) {
-        out[4 * l]     = dl1[0] * ((q0[l] >> shift) & 3) - ml1[0];
-        out[4 * l + 1] = dl1[1] * ((q1[l] >> shift) & 3) - ml1[1];
-        out[4 * l + 2] = dl1[2] * ((q2[l] >> shift) & 3) - ml1[2];
-        out[4 * l + 3] = dl1[3] * ((q3[l] >> shift) & 3) - ml1[3];
-    }
-    for (int l = 0; l < 16; ++l) {
-        hi[4 * l]     = dl2[0] * ((q0[l + 16] >> shift) & 3) - ml2[0];
-        hi[4 * l + 1] = dl2[1] * ((q1[l + 16] >> shift) & 3) - ml2[1];
-        hi[4 * l + 2] = dl2[2] * ((q2[l + 16] >> shift) & 3) - ml2[2];
-        hi[4 * l + 3] = dl2[3] * ((q3[l + 16] >> shift) & 3) - ml2[3];
-    }
-}
-
-static void HOT_KERNEL rows4_q2_K(const void* src, size_t row_size, float* restrict dst, int k) {
-    ROWS4_K_HEAD(block_q2_K)
-    for (int i = 0; i < nb; i++) {
-        float d[4], min[4];
-        const uint8_t* q[4];
-        const uint8_t* scales[4];
-        for (int r = 0; r < 4; r++) {
-            d[r] = fp16_to_fp32(b[r][i].d);
-            min[r] = fp16_to_fp32(b[r][i].dmin);
-            q[r] = b[r][i].qs;
-            scales[r] = b[r][i].scales;
-        }
-        float* restrict out = dst + i * (4 * QK_K);
-        for (int n = 0; n < QK_K; n += 128) {
-            float dl[8][4], ml[8][4];
-            for (int r = 0; r < 4; r++) {
-                for (int j = 0; j < 8; ++j) {
-                    uint8_t sc = scales[r][j];
-                    dl[j][r] = d[r] * (sc & 0xF);
-                    ml[j][r] = min[r] * (sc >> 4);
-                }
-            }
-            rows4_q2_K_32(out, q, 0, dl[0], ml[0], dl[1], ml[1]);
-            rows4_q2_K_32(out + 4 * 32, q, 2, dl[2], ml[2], dl[3], ml[3]);
-            rows4_q2_K_32(out + 4 * 64, q, 4, dl[4], ml[4], dl[5], ml[5]);
-            rows4_q2_K_32(out + 4 * 96, q, 6, dl[6], ml[6], dl[7], ml[7]);
-            out += 4 * 128;
-            for (int r = 0; r < 4; r++) {
-                q[r] += 32;
-                scales[r] += 8;
-            }
-        }
-    }
-}
-
-// 4 rows of Q6_K blocks -> interleaved floats (per-element expressions of
-// dequantize_row_q6_K). Only the whole-row kernel of the output projection uses
-// it: in the chunked kernel it loses to the row dequantizer (two sources per
-// weight spill registers)
-static void rows4_q6_K(const void* src, size_t row_size, float* restrict dst, int k) {
-    ROWS4_K_HEAD(block_q6_K)
-    for (int i = 0; i < nb; i++) {
-        float d[4];
-        const uint8_t* ql[4];
-        const uint8_t* qh[4];
-        const int8_t* sc[4];
-        for (int r = 0; r < 4; r++) {
-            d[r] = fp16_to_fp32(b[r][i].d);
-            ql[r] = b[r][i].ql;
-            qh[r] = b[r][i].qh;
-            sc[r] = b[r][i].scales;
-        }
-        float* restrict out = dst + i * (4 * QK_K);
-        for (int n = 0; n < QK_K; n += 128) {
-            for (int h = 0; h < 2; h++) {
-                float d0[4], d2[4], d4[4], d6[4];
-                for (int r = 0; r < 4; r++) {
-                    d0[r] = d[r] * sc[r][h + 0];
-                    d2[r] = d[r] * sc[r][h + 2];
-                    d4[r] = d[r] * sc[r][h + 4];
-                    d6[r] = d[r] * sc[r][h + 6];
-                }
-                const uint8_t* restrict l0 = ql[0] + 16 * h;
-                const uint8_t* restrict l1 = ql[1] + 16 * h;
-                const uint8_t* restrict l2 = ql[2] + 16 * h;
-                const uint8_t* restrict l3 = ql[3] + 16 * h;
-                const uint8_t* restrict h0 = qh[0] + 16 * h;
-                const uint8_t* restrict h1 = qh[1] + 16 * h;
-                const uint8_t* restrict h2 = qh[2] + 16 * h;
-                const uint8_t* restrict h3 = qh[3] + 16 * h;
-                float* restrict y0 = out + 4 * (16 * h);
-                float* restrict y1 = y0 + 4 * 32;
-                float* restrict y2 = y0 + 4 * 64;
-                float* restrict y3 = y0 + 4 * 96;
-                for (int l = 0; l < 16; ++l) {
-                    y0[4 * l]     = d0[0] * ((int8_t)((l0[l] & 0xF) | (((h0[l] >> 0) & 3) << 4)) - 32);
-                    y0[4 * l + 1] = d0[1] * ((int8_t)((l1[l] & 0xF) | (((h1[l] >> 0) & 3) << 4)) - 32);
-                    y0[4 * l + 2] = d0[2] * ((int8_t)((l2[l] & 0xF) | (((h2[l] >> 0) & 3) << 4)) - 32);
-                    y0[4 * l + 3] = d0[3] * ((int8_t)((l3[l] & 0xF) | (((h3[l] >> 0) & 3) << 4)) - 32);
-                }
-                for (int l = 0; l < 16; ++l) {
-                    y1[4 * l]     = d2[0] * ((int8_t)((l0[l + 32] & 0xF) | (((h0[l] >> 2) & 3) << 4)) - 32);
-                    y1[4 * l + 1] = d2[1] * ((int8_t)((l1[l + 32] & 0xF) | (((h1[l] >> 2) & 3) << 4)) - 32);
-                    y1[4 * l + 2] = d2[2] * ((int8_t)((l2[l + 32] & 0xF) | (((h2[l] >> 2) & 3) << 4)) - 32);
-                    y1[4 * l + 3] = d2[3] * ((int8_t)((l3[l + 32] & 0xF) | (((h3[l] >> 2) & 3) << 4)) - 32);
-                }
-                for (int l = 0; l < 16; ++l) {
-                    y2[4 * l]     = d4[0] * ((int8_t)((l0[l] >> 4) | (((h0[l] >> 4) & 3) << 4)) - 32);
-                    y2[4 * l + 1] = d4[1] * ((int8_t)((l1[l] >> 4) | (((h1[l] >> 4) & 3) << 4)) - 32);
-                    y2[4 * l + 2] = d4[2] * ((int8_t)((l2[l] >> 4) | (((h2[l] >> 4) & 3) << 4)) - 32);
-                    y2[4 * l + 3] = d4[3] * ((int8_t)((l3[l] >> 4) | (((h3[l] >> 4) & 3) << 4)) - 32);
-                }
-                for (int l = 0; l < 16; ++l) {
-                    y3[4 * l]     = d6[0] * ((int8_t)((l0[l + 32] >> 4) | (((h0[l] >> 6) & 3) << 4)) - 32);
-                    y3[4 * l + 1] = d6[1] * ((int8_t)((l1[l + 32] >> 4) | (((h1[l] >> 6) & 3) << 4)) - 32);
-                    y3[4 * l + 2] = d6[2] * ((int8_t)((l2[l + 32] >> 4) | (((h2[l] >> 6) & 3) << 4)) - 32);
-                    y3[4 * l + 3] = d6[3] * ((int8_t)((l3[l + 32] >> 4) | (((h3[l] >> 6) & 3) << 4)) - 32);
-                }
-            }
-            out += 4 * 128;
-            for (int r = 0; r < 4; r++) {
-                ql[r] += 64;
-                qh[r] += 32;
-                sc[r] += 8;
-            }
-        }
-    }
-}
-
-// Get the 4-row conversion for a tensor (NULL: a format without one, or rows
-// whose length is not a multiple of 4)
-static inline rows4_func get_rows4_func(enum ggml_type type, int n_cols) {
-    if (n_cols & 3) return NULL;
-    switch (type) {
-        case GGML_TYPE_Q8_0:  return (n_cols % QK8_0) ? NULL : rows4_q8_0;
-        case GGML_TYPE_Q2_K:  return (n_cols % QK_K) ? NULL : rows4_q2_K;
-        case GGML_TYPE_Q4_K:  return (n_cols % QK_K) ? NULL : rows4_q4_K;
-        case GGML_TYPE_F16:   return rows4_f16;
-        case GGML_TYPE_BF16:
-        case GGML_TYPE_BF16_ALT: return rows4_bf16;
-        case GGML_TYPE_F32:   return rows4_f32;
-        default:              return NULL;
-    }
-}
-
-// Columns converted per step by the 32-column and float formats (the K-quants
-// take one 256-column block, whose converted rows stay in the L1 cache): each
-// weight row is read in fewer pieces, which the big matrices pay for
+// Columns converted per step by the single-token kernel: each weight row is
+// read in fewer pieces, which the big matrices pay for
 #define ROWS4_CHUNK 384
-
-// cn columns of 4 consecutive weight rows -> interleaved floats. `rows` points
-// at the first of those columns in the first row; dequantized formats go
-// through a small stack buffer.
-static inline void rows4_convert(const QuantizedTensor* qw, const char* rows, int cn, float* restrict dst) {
-    if (qw->rows4_func) {
-        qw->rows4_func(rows, qw->row_size, dst, cn);
-    } else {
-        float rowbuf[4 * 256];
-        deq_row_func dfunc = qw->deq_func;
-        size_t row_size = qw->row_size;
-        dfunc(rows, rowbuf, cn);
-        dfunc(rows + row_size, rowbuf + cn, cn);
-        dfunc(rows + 2 * row_size, rowbuf + 2 * cn, cn);
-        dfunc(rows + 3 * row_size, rowbuf + 3 * cn, cn);
-        rows4_f32(rowbuf, (size_t)cn * sizeof(float), dst, cn);
-    }
-}
 
 // Four floats handled as one value: a vector type where the compiler has them
 // (GCC, clang: one register, one instruction per step), a plain struct otherwise.
-// A step of four running sums is s += w * xv with xv the same for the four:
-//  - FUSED4_STEP: a single expression (the compiler may contract it into a
-//    multiply-add, exactly as it does for the scalar sum += w * x);
-//  - SPLIT4_STEP: the product is rounded before the add (two statements, so
-//    it is never contracted).
+// A step of four running sums is s += w * xv with xv the same for the four, a
+// single expression (the compiler may contract it into a multiply-add, exactly
+// as it does for the scalar sum += w * x).
 #if defined(__GNUC__)
 typedef float float4 __attribute__((vector_size(16)));
-#define FUSED4_STEP(s, w, xv) ((s) += (w) * (xv))
-#define SPLIT4_STEP(s, w, xv) do { float4 p_ = (w) * (xv); (s) += p_; } while (0)
+#define STEP4(s, w, xv) ((s) += (w) * (xv))
 #else
 typedef struct { float v[4]; } float4;
-#define FUSED4_STEP(s, w, xv) do { \
+#define STEP4(s, w, xv) do { \
     (s).v[0] += (w).v[0] * (xv); (s).v[1] += (w).v[1] * (xv); \
     (s).v[2] += (w).v[2] * (xv); (s).v[3] += (w).v[3] * (xv); \
-} while (0)
-#define SPLIT4_STEP(s, w, xv) do { \
-    float p0_ = (w).v[0] * (xv), p1_ = (w).v[1] * (xv), p2_ = (w).v[2] * (xv), p3_ = (w).v[3] * (xv); \
-    (s).v[0] += p0_; (s).v[1] += p1_; (s).v[2] += p2_; (s).v[3] += p3_; \
 } while (0)
 #endif
 
@@ -2805,145 +727,115 @@ static inline void store4(float* p, float4 v) {
 }
 
 // 32 running sums (8 groups of 4 rows, buf + gs * group) over cn columns of one token
-#define DOT32_BODY(STEP) \
-    const float* b1 = buf + gs; \
-    const float* b2 = buf + 2 * gs; \
-    const float* b3 = buf + 3 * gs; \
-    const float* b4 = buf + 4 * gs; \
-    const float* b5 = buf + 5 * gs; \
-    const float* b6 = buf + 6 * gs; \
-    const float* b7 = buf + 7 * gs; \
-    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8), a3 = load4(sums + 12); \
-    float4 a4 = load4(sums + 16), a5 = load4(sums + 20), a6 = load4(sums + 24), a7 = load4(sums + 28); \
-    for (int j = 0; j < cn; j++) { \
-        float xj = x[j]; \
-        STEP(a0, load4(buf + 4 * j), xj); \
-        STEP(a1, load4(b1 + 4 * j), xj); \
-        STEP(a2, load4(b2 + 4 * j), xj); \
-        STEP(a3, load4(b3 + 4 * j), xj); \
-        STEP(a4, load4(b4 + 4 * j), xj); \
-        STEP(a5, load4(b5 + 4 * j), xj); \
-        STEP(a6, load4(b6 + 4 * j), xj); \
-        STEP(a7, load4(b7 + 4 * j), xj); \
-    } \
-    store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2); store4(sums + 12, a3); \
+static void dot32(float* sums, const float* buf, int gs, int cn, const float* x) {
+    const float* b1 = buf + gs;
+    const float* b2 = buf + 2 * gs;
+    const float* b3 = buf + 3 * gs;
+    const float* b4 = buf + 4 * gs;
+    const float* b5 = buf + 5 * gs;
+    const float* b6 = buf + 6 * gs;
+    const float* b7 = buf + 7 * gs;
+    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8), a3 = load4(sums + 12);
+    float4 a4 = load4(sums + 16), a5 = load4(sums + 20), a6 = load4(sums + 24), a7 = load4(sums + 28);
+    for (int j = 0; j < cn; j++) {
+        float xj = x[j];
+        STEP4(a0, load4(buf + 4 * j), xj);
+        STEP4(a1, load4(b1 + 4 * j), xj);
+        STEP4(a2, load4(b2 + 4 * j), xj);
+        STEP4(a3, load4(b3 + 4 * j), xj);
+        STEP4(a4, load4(b4 + 4 * j), xj);
+        STEP4(a5, load4(b5 + 4 * j), xj);
+        STEP4(a6, load4(b6 + 4 * j), xj);
+        STEP4(a7, load4(b7 + 4 * j), xj);
+    }
+    store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2); store4(sums + 12, a3);
     store4(sums + 16, a4); store4(sums + 20, a5); store4(sums + 24, a6); store4(sums + 28, a7);
-
-static void dot32_fused(float* sums, const float* buf, int gs, int cn, const float* x) {
-    DOT32_BODY(FUSED4_STEP)
-}
-
-static void dot32_split(float* sums, const float* buf, int gs, int cn, const float* x) {
-    DOT32_BODY(SPLIT4_STEP)
 }
 
 // 64 running sums (8 tokens x 8 rows: sums[8 * token + row], the rows as two
 // interleaved groups wa and wb) over cn columns
-#define DOT8X8_BODY(STEP) \
-    const float* x0 = xt[0]; \
-    const float* x1 = xt[1]; \
-    const float* x2 = xt[2]; \
-    const float* x3 = xt[3]; \
-    const float* x4 = xt[4]; \
-    const float* x5 = xt[5]; \
-    const float* x6 = xt[6]; \
-    const float* x7 = xt[7]; \
-    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8), a3 = load4(sums + 12); \
-    float4 a4 = load4(sums + 16), a5 = load4(sums + 20), a6 = load4(sums + 24), a7 = load4(sums + 28); \
-    float4 a8 = load4(sums + 32), a9 = load4(sums + 36), a10 = load4(sums + 40), a11 = load4(sums + 44); \
-    float4 a12 = load4(sums + 48), a13 = load4(sums + 52), a14 = load4(sums + 56), a15 = load4(sums + 60); \
-    for (int j = 0; j < cn; j++) { \
-        float4 w0 = load4(wa + 4 * j); \
-        float4 w1 = load4(wb + 4 * j); \
-        float xv; \
-        xv = x0[j]; STEP(a0, w0, xv); STEP(a1, w1, xv); \
-        xv = x1[j]; STEP(a2, w0, xv); STEP(a3, w1, xv); \
-        xv = x2[j]; STEP(a4, w0, xv); STEP(a5, w1, xv); \
-        xv = x3[j]; STEP(a6, w0, xv); STEP(a7, w1, xv); \
-        xv = x4[j]; STEP(a8, w0, xv); STEP(a9, w1, xv); \
-        xv = x5[j]; STEP(a10, w0, xv); STEP(a11, w1, xv); \
-        xv = x6[j]; STEP(a12, w0, xv); STEP(a13, w1, xv); \
-        xv = x7[j]; STEP(a14, w0, xv); STEP(a15, w1, xv); \
-    } \
-    store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2); store4(sums + 12, a3); \
-    store4(sums + 16, a4); store4(sums + 20, a5); store4(sums + 24, a6); store4(sums + 28, a7); \
-    store4(sums + 32, a8); store4(sums + 36, a9); store4(sums + 40, a10); store4(sums + 44, a11); \
+static void dot8x8(float* sums, const float* wa, const float* wb, int cn, const float* const* xt) {
+    const float* x0 = xt[0];
+    const float* x1 = xt[1];
+    const float* x2 = xt[2];
+    const float* x3 = xt[3];
+    const float* x4 = xt[4];
+    const float* x5 = xt[5];
+    const float* x6 = xt[6];
+    const float* x7 = xt[7];
+    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8), a3 = load4(sums + 12);
+    float4 a4 = load4(sums + 16), a5 = load4(sums + 20), a6 = load4(sums + 24), a7 = load4(sums + 28);
+    float4 a8 = load4(sums + 32), a9 = load4(sums + 36), a10 = load4(sums + 40), a11 = load4(sums + 44);
+    float4 a12 = load4(sums + 48), a13 = load4(sums + 52), a14 = load4(sums + 56), a15 = load4(sums + 60);
+    for (int j = 0; j < cn; j++) {
+        float4 w0 = load4(wa + 4 * j);
+        float4 w1 = load4(wb + 4 * j);
+        float xv;
+        xv = x0[j]; STEP4(a0, w0, xv); STEP4(a1, w1, xv);
+        xv = x1[j]; STEP4(a2, w0, xv); STEP4(a3, w1, xv);
+        xv = x2[j]; STEP4(a4, w0, xv); STEP4(a5, w1, xv);
+        xv = x3[j]; STEP4(a6, w0, xv); STEP4(a7, w1, xv);
+        xv = x4[j]; STEP4(a8, w0, xv); STEP4(a9, w1, xv);
+        xv = x5[j]; STEP4(a10, w0, xv); STEP4(a11, w1, xv);
+        xv = x6[j]; STEP4(a12, w0, xv); STEP4(a13, w1, xv);
+        xv = x7[j]; STEP4(a14, w0, xv); STEP4(a15, w1, xv);
+    }
+    store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2); store4(sums + 12, a3);
+    store4(sums + 16, a4); store4(sums + 20, a5); store4(sums + 24, a6); store4(sums + 28, a7);
+    store4(sums + 32, a8); store4(sums + 36, a9); store4(sums + 40, a10); store4(sums + 44, a11);
     store4(sums + 48, a12); store4(sums + 52, a13); store4(sums + 56, a14); store4(sums + 60, a15);
-
-static void dot8x8_fused(float* sums, const float* wa, const float* wb, int cn, const float* const* xt) {
-    DOT8X8_BODY(FUSED4_STEP)
-}
-
-static void dot8x8_split(float* sums, const float* wa, const float* wb, int cn, const float* const* xt) {
-    DOT8X8_BODY(SPLIT4_STEP)
 }
 
 // 24 and 16 running sums (6 and 4 groups of 4 rows, buf + gs * group) over cn
-// columns of one token, like DOT32_BODY
-#define DOT24_BODY(STEP) \
-    const float* b1 = buf + gs; \
-    const float* b2 = buf + 2 * gs; \
-    const float* b3 = buf + 3 * gs; \
-    const float* b4 = buf + 4 * gs; \
-    const float* b5 = buf + 5 * gs; \
-    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8); \
-    float4 a3 = load4(sums + 12), a4 = load4(sums + 16), a5 = load4(sums + 20); \
-    for (int j = 0; j < cn; j++) { \
-        float xj = x[j]; \
-        STEP(a0, load4(buf + 4 * j), xj); \
-        STEP(a1, load4(b1 + 4 * j), xj); \
-        STEP(a2, load4(b2 + 4 * j), xj); \
-        STEP(a3, load4(b3 + 4 * j), xj); \
-        STEP(a4, load4(b4 + 4 * j), xj); \
-        STEP(a5, load4(b5 + 4 * j), xj); \
-    } \
-    store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2); \
+// columns of one token, like dot32
+static void dot24(float* sums, const float* buf, int gs, int cn, const float* x) {
+    const float* b1 = buf + gs;
+    const float* b2 = buf + 2 * gs;
+    const float* b3 = buf + 3 * gs;
+    const float* b4 = buf + 4 * gs;
+    const float* b5 = buf + 5 * gs;
+    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8);
+    float4 a3 = load4(sums + 12), a4 = load4(sums + 16), a5 = load4(sums + 20);
+    for (int j = 0; j < cn; j++) {
+        float xj = x[j];
+        STEP4(a0, load4(buf + 4 * j), xj);
+        STEP4(a1, load4(b1 + 4 * j), xj);
+        STEP4(a2, load4(b2 + 4 * j), xj);
+        STEP4(a3, load4(b3 + 4 * j), xj);
+        STEP4(a4, load4(b4 + 4 * j), xj);
+        STEP4(a5, load4(b5 + 4 * j), xj);
+    }
+    store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2);
     store4(sums + 12, a3); store4(sums + 16, a4); store4(sums + 20, a5);
+}
 
-#define DOT16_BODY(STEP) \
-    const float* b1 = buf + gs; \
-    const float* b2 = buf + 2 * gs; \
-    const float* b3 = buf + 3 * gs; \
-    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8), a3 = load4(sums + 12); \
-    for (int j = 0; j < cn; j++) { \
-        float xj = x[j]; \
-        STEP(a0, load4(buf + 4 * j), xj); \
-        STEP(a1, load4(b1 + 4 * j), xj); \
-        STEP(a2, load4(b2 + 4 * j), xj); \
-        STEP(a3, load4(b3 + 4 * j), xj); \
-    } \
+static void dot16(float* sums, const float* buf, int gs, int cn, const float* x) {
+    const float* b1 = buf + gs;
+    const float* b2 = buf + 2 * gs;
+    const float* b3 = buf + 3 * gs;
+    float4 a0 = load4(sums), a1 = load4(sums + 4), a2 = load4(sums + 8), a3 = load4(sums + 12);
+    for (int j = 0; j < cn; j++) {
+        float xj = x[j];
+        STEP4(a0, load4(buf + 4 * j), xj);
+        STEP4(a1, load4(b1 + 4 * j), xj);
+        STEP4(a2, load4(b2 + 4 * j), xj);
+        STEP4(a3, load4(b3 + 4 * j), xj);
+    }
     store4(sums, a0); store4(sums + 4, a1); store4(sums + 8, a2); store4(sums + 12, a3);
-
-static void dot24_fused(float* sums, const float* buf, int gs, int cn, const float* x) {
-    DOT24_BODY(FUSED4_STEP)
 }
 
-static void dot24_split(float* sums, const float* buf, int gs, int cn, const float* x) {
-    DOT24_BODY(SPLIT4_STEP)
-}
-
-static void dot16_fused(float* sums, const float* buf, int gs, int cn, const float* x) {
-    DOT16_BODY(FUSED4_STEP)
-}
-
-static void dot16_split(float* sums, const float* buf, int gs, int cn, const float* x) {
-    DOT16_BODY(SPLIT4_STEP)
-}
-
-// Single-token matmul of the output projection (65536 rows or more) for the
-// formats with a 4-row converter: whole rows, G groups of 4 rows per pass (8
-// or 6, as many as the thread's region holds), so every weight row is read
-// once and sequentially instead of in column chunks, which is what a matrix
+// Single-token matmul of the output projection (65536 rows or more): whole rows,
+// G groups of 4 rows per pass (8, 6 or 4, as many as the thread's region
+// holds), so every weight row is read once and sequentially instead of in column chunks, which is what a matrix
 // of that many rows is bound by (the layer matrices lose with it: their
 // converted rows no longer fit the L1 cache). The groups sit gs floats apart.
 // Same conversion and the same per-row left-to-right sums as the chunked
 // kernel, so the results are identical.
-static void HOT_KERNEL matmul_rows_full(float* xout, const float* x, const QuantizedTensor* qw, rows4_func conv, int G, int gs) {
+static void HOT_KERNEL matmul_rows_full(float* xout, const float* x, const QuantizedTensor* qw, int G, int gs) {
     int d = qw->rows;
     int n = qw->cols;
     size_t row_size = qw->row_size;
     const char* data = (const char*)qw->data;
-    int fused = (qw->deq_func != NULL);
     int R = 4 * G;
     int ngroups = d / R;
     int g;
@@ -2953,31 +845,24 @@ static void HOT_KERNEL matmul_rows_full(float* xout, const float* x, const Quant
         float* buf = deq_buf + omp_get_thread_num() * deq_buf_stride;
         float sums[32] = {0};
         for (int q = 0; q < G; q++) {
-            conv(data + (size_t)(i + 4 * q) * row_size, row_size, buf + q * gs, n);
+            rows4_q8_0(data + (size_t)(i + 4 * q) * row_size, row_size, buf + q * gs, n);
         }
         if (G == 8) {
-            if (fused) dot32_fused(sums, buf, gs, n, x); else dot32_split(sums, buf, gs, n, x);
+            dot32(sums, buf, gs, n, x);
         } else if (G == 6) {
-            if (fused) dot24_fused(sums, buf, gs, n, x); else dot24_split(sums, buf, gs, n, x);
+            dot24(sums, buf, gs, n, x);
         } else {
-            if (fused) dot16_fused(sums, buf, gs, n, x); else dot16_split(sums, buf, gs, n, x);
+            dot16(sums, buf, gs, n, x);
         }
         memcpy(xout + i, sums, R * sizeof(float));
     }
 
     int done = ngroups * R;
     if (done < d) {
-        if (fused) {
-            QuantizedTensor tail = *qw;
-            tail.data = (void*)(data + (size_t)done * row_size);
-            tail.rows = d - done;
-            matmul_deq_16row(xout + done, x, &tail);
-        } else {
-            cached_dot_func dot_func = qw->dot_func;
-            for (int r = done; r < d; r++) {
-                xout[r] = dot_func(x, data + (size_t)r * row_size, n);
-            }
-        }
+        QuantizedTensor tail = *qw;
+        tail.data = (void*)(data + (size_t)done * row_size);
+        tail.rows = d - done;
+        matmul_deq_16row(xout + done, x, &tail);
     }
 }
 
@@ -2998,50 +883,32 @@ static inline int rows_full_groups(int n, int* gs_out) {
     return c;
 }
 
-// Single-token matmul: 32 rows per pass, converted in column chunks into the
-// per-thread deq_buf (8 interleaved groups of 4 rows); whole rows instead when
-// the format has a 4-row converter and at least 16 rows fit the region
-static void HOT_KERNEL matmul_rows32(float* xout, const float* x, const QuantizedTensor* qw) {
+// Computes xout = W @ x for one token, where W is a Q8_0 matrix (d rows, n cols):
+// 32 rows per pass, converted in column chunks into the per-thread deq_buf (8
+// interleaved groups of 4 rows); whole rows instead in the output projection,
+// when at least 16 of them fit the region
+static void HOT_KERNEL matmul_quantized(float* xout, const float* x, const QuantizedTensor* qw) {
     int d = qw->rows;
     int n = qw->cols;
     size_t row_size = qw->row_size;
     const char* data = (const char*)qw->data;
-    int block_size = get_block_size(qw->type);
-    size_t type_size = get_type_size(qw->type);
-    int fused = (qw->deq_func != NULL);
 
     if (d >= 65536) {
-        rows4_func conv = qw->rows4_func;
-        if (!conv && qw->type == GGML_TYPE_Q6_K && (n % QK_K) == 0) conv = rows4_q6_K;
-        if (conv) {
-            int gs;
-            int G = rows_full_groups(n, &gs);
-            // 16 rows only pay for the dequantized formats (their conversion
-            // dominates); the float formats need 24 or more
-            if (G >= 6 || (G >= 4 && fused)) {
-                matmul_rows_full(xout, x, qw, conv, G, gs);
-                return;
-            }
+        int gs;
+        int G = rows_full_groups(n, &gs);
+        if (G) {
+            matmul_rows_full(xout, x, qw, G, gs);
+            return;
         }
     }
 
     // Column chunks are whole blocks; the 32 converted rows of a chunk fit the
-    // thread's region. For the 32-column and float formats the 8 groups of 4
-    // rows sit 16 floats (64 bytes) further apart than their size when there is
-    // room, so the 8 streams dot32 reads do not fall on the same cache sets when
-    // 16 * cn bytes is a power of two (the K-quants keep their 256-column
-    // layout: their conversion dominates and showed no gain).
-    int max_chunk = block_size >= 256 ? 256 : ROWS4_CHUNK;
-    int pad = block_size >= 256 ? 0 : 16;
-    int chunk = (deq_buf_stride - 7 * pad) / 32;
-    if (chunk > max_chunk) chunk = max_chunk;
-    chunk -= chunk % block_size;
-    if (chunk <= 0) {
-        pad = 0;
-        chunk = deq_buf_stride / 32;
-        if (chunk > max_chunk) chunk = max_chunk;
-        chunk -= chunk % block_size;
-    }
+    // thread's region. The 8 groups of 4 rows sit 16 floats (64 bytes) further
+    // apart than their size, so the 8 streams dot32 reads do not fall on the
+    // same cache sets when 16 * cn bytes is a power of two.
+    int chunk = (deq_buf_stride - 7 * 16) / 32;
+    if (chunk > ROWS4_CHUNK) chunk = ROWS4_CHUNK;
+    chunk -= chunk % QK8_0;
 
     int ngroups = chunk > 0 ? d / 32 : 0;
     int g;
@@ -3053,62 +920,40 @@ static void HOT_KERNEL matmul_rows32(float* xout, const float* x, const Quantize
         for (int c0 = 0; c0 < n; c0 += chunk) {
             int cn = n - c0;
             if (cn > chunk) cn = chunk;
-            size_t boff = (size_t)(c0 / block_size) * type_size;
-            int gs = 4 * cn + pad;
+            size_t boff = (size_t)(c0 / QK8_0) * Q8_0_BLOCK_SIZE;
+            int gs = 4 * cn + 16;
             for (int q = 0; q < 8; q++) {
-                rows4_convert(qw, data + (size_t)(i + 4 * q) * row_size + boff, cn, buf + q * gs);
+                rows4_q8_0(data + (size_t)(i + 4 * q) * row_size + boff, row_size, buf + q * gs, cn);
             }
-            if (fused) {
-                dot32_fused(sums, buf, gs, cn, x + c0);
-            } else {
-                dot32_split(sums, buf, gs, cn, x + c0);
-            }
+            dot32(sums, buf, gs, cn, x + c0);
         }
         memcpy(xout + i, sums, sizeof(sums));
     }
 
     int done = ngroups * 32;
     if (done < d) {
-        if (fused) {
-            QuantizedTensor tail = *qw;
-            tail.data = (void*)(data + (size_t)done * row_size);
-            tail.rows = d - done;
-            matmul_deq_16row(xout + done, x, &tail);
-        } else {
-            cached_dot_func dot_func = qw->dot_func;
-            for (int r = done; r < d; r++) {
-                xout[r] = dot_func(x, data + (size_t)r * row_size, n);
-            }
-        }
+        QuantizedTensor tail = *qw;
+        tail.data = (void*)(data + (size_t)done * row_size);
+        tail.rows = d - done;
+        matmul_deq_16row(xout + done, x, &tail);
     }
 }
 
 // Prefill matmul: 8 rows per pass, converted in column chunks and multiplied
 // with the tokens of the batch 8 at a time (a last group with fewer tokens
 // repeats its first one and drops the extra results)
-static void HOT_KERNEL matmul_rows8_batch(float* xout, const float* x, const QuantizedTensor* qw,
+static void HOT_KERNEL matmul_quantized_batch(float* xout, const float* x, const QuantizedTensor* qw,
                                int batch_size, int in_stride, int out_stride) {
     int d = qw->rows;
     int n = qw->cols;
     size_t row_size = qw->row_size;
     const char* data = (const char*)qw->data;
-    int block_size = get_block_size(qw->type);
-    size_t type_size = get_type_size(qw->type);
-    int fused = (qw->deq_func != NULL);
 
-    // 256 columns per step; for the 32-column and float formats the second
-    // group of 4 rows sits 16 floats past the first when the buffer has room
-    // (see matmul_rows32)
-    int pad = block_size >= 256 ? 0 : 16;
-    int chunk = (deq_buf_stride - pad) / 8;
+    // 256 columns per step; the second group of 4 rows sits 16 floats past the
+    // first (see matmul_quantized)
+    int chunk = (deq_buf_stride - 16) / 8;
     if (chunk > 256) chunk = 256;
-    chunk -= chunk % block_size;
-    if (chunk <= 0) {
-        pad = 0;
-        chunk = deq_buf_stride / 8;
-        if (chunk > 256) chunk = 256;
-        chunk -= chunk % block_size;
-    }
+    chunk -= chunk % QK8_0;
 
     int ngroups = (chunk > 0 && batch_size <= PREFILL_BATCH_SIZE) ? d / 8 : 0;
     int g;
@@ -3121,19 +966,15 @@ static void HOT_KERNEL matmul_rows8_batch(float* xout, const float* x, const Qua
         for (int c0 = 0; c0 < n; c0 += chunk) {
             int cn = n - c0;
             if (cn > chunk) cn = chunk;
-            size_t boff = (size_t)(c0 / block_size) * type_size;
-            rows4_convert(qw, data + (size_t)i * row_size + boff, cn, buf);
-            rows4_convert(qw, data + (size_t)(i + 4) * row_size + boff, cn, buf + 4 * cn + pad);
+            size_t boff = (size_t)(c0 / QK8_0) * Q8_0_BLOCK_SIZE;
+            rows4_q8_0(data + (size_t)i * row_size + boff, row_size, buf, cn);
+            rows4_q8_0(data + (size_t)(i + 4) * row_size + boff, row_size, buf + 4 * cn + 16, cn);
             for (int b = 0; b < batch_size; b += 8) {
                 const float* xt[8];
                 for (int t = 0; t < 8; t++) {
                     xt[t] = x + (size_t)(b + t < batch_size ? b + t : b) * in_stride + c0;
                 }
-                if (fused) {
-                    dot8x8_fused(sums[b / 8], buf, buf + 4 * cn + pad, cn, xt);
-                } else {
-                    dot8x8_split(sums[b / 8], buf, buf + 4 * cn + pad, cn, xt);
-                }
+                dot8x8(sums[b / 8], buf, buf + 4 * cn + 16, cn, xt);
             }
         }
         for (int b = 0; b < batch_size; b++) {
@@ -3143,83 +984,15 @@ static void HOT_KERNEL matmul_rows8_batch(float* xout, const float* x, const Qua
 
     int done = ngroups * 8;
     if (done < d) {
-        if (fused) {
-            QuantizedTensor tail = *qw;
-            tail.data = (void*)(data + (size_t)done * row_size);
-            tail.rows = d - done;
-            matmul_deq_batch_4row(xout + done, x, &tail, batch_size, in_stride, out_stride);
-        } else {
-            cached_dot_func dot_func = qw->dot_func;
-            for (int r = done; r < d; r++) {
-                const void* row = data + (size_t)r * row_size;
-                for (int b = 0; b < batch_size; b++) {
-                    xout[b * out_stride + r] = dot_func(x + b * in_stride, row, n);
-                }
-            }
-        }
+        QuantizedTensor tail = *qw;
+        tail.data = (void*)(data + (size_t)done * row_size);
+        tail.rows = d - done;
+        matmul_deq_batch_4row(xout + done, x, &tail, batch_size, in_stride, out_stride);
     }
 }
 
-// Fused quantized matrix-vector multiplication
-// Computes xout = W @ x where W is quantized (d rows, n cols)
-// W is stored row-major: each row has n elements in quantized form
-// Uses Q8_0 quantized input path when available for integer dot products
-void HOT_KERNEL matmul_quantized(float* xout, const float* x, const QuantizedTensor* qw) {
-    // Dequantizable types (Q8_0, K-quants) and float formats (F16, BF16, F32):
-    // 32-row convert-then-dot kernel
-    if ((qw->deq_func || qw->rows4_func) && deq_buf) {
-        matmul_rows32(xout, x, qw);
-        return;
-    }
-
-    int d = qw->rows;
-    int n = qw->cols;
-    size_t row_size = qw->row_size;  // use cached row_size
-    const char* data = (const char*)qw->data;
-
-    // Try Q8_0 quantized input path (integer dot products - faster)
-    // Use cached function pointer from tensor (avoids switch dispatch per call)
-    cached_q8_func q8_func = qw->q8_func;
-    if (q8_func && q8_buf) {
-        // Quantize x to Q8_0 once before the parallel loop
-        quantize_row_q8_0(x, q8_buf, n);
-
-        // Block-32 formats: 4-row kernel over unpacked int8 weights
-        int has_min;
-        unpack_b32_func unpack = deq_buf ? get_unpack_b32_func(qw->type, &has_min) : NULL;
-        if (unpack) {
-            matmul_b32_q8_0(xout, qw, q8_buf, unpack, has_min);
-            return;
-        }
-
-        int i;
-        #pragma omp parallel for private(i)
-        for (i = 0; i < d; i++) {
-            const void* row = data + i * row_size;
-            xout[i] = q8_func(q8_buf, row, n);
-        }
-        return;
-    }
-
-    // Fallback: float dot products (for F16, BF16, F32 weights)
-    // Use cached function pointer from tensor
-    cached_dot_func dot_func = qw->dot_func;
-    if (!dot_func) {
-        fprintf(stderr, "Unsupported quantization type in matmul: %d\n", qw->type);
-        exit(1);
-    }
-
-    int i;
-    #pragma omp parallel for private(i)
-    for (i = 0; i < d; i++) {
-        const void* row = data + i * row_size;
-        xout[i] = dot_func(x, row, n);
-    }
-}
-
-// Single-token matmul for the dequantizable types (Q8_0 and the K-quants),
-// used by matmul_rows32 for the rows left over after its 32-row groups and
-// when the per-thread deq_buf cannot hold one of its chunks:
+// Single-token matmul used by matmul_quantized for the rows left over after its
+// groups and when the per-thread deq_buf cannot hold one of its chunks:
 // 16 rows per pass. Dequantizes the 16 rows into the
 // per-thread deq_buf (in column chunks when 16 full rows do not fit) and runs 16
 // independent multiply-accumulate chains, so the CPU can overlap four times
@@ -3232,15 +1005,12 @@ static void HOT_KERNEL matmul_deq_16row(float* xout, const float* x, const Quant
     int n = qw->cols;
     size_t row_size = qw->row_size;
     const char* data = (const char*)qw->data;
-    deq_row_func dfunc = qw->deq_func;
-    int block_size = get_block_size(qw->type);
-    size_t type_size = get_type_size(qw->type);
 
-    // Column chunks are whole blocks (32 for Q8_0, 256 for the K-quants)
+    // Column chunks are whole blocks
     int chunk = deq_buf_stride / 16;
-    chunk -= chunk % block_size;
+    chunk -= chunk % QK8_0;
     if (chunk > n) chunk = n;
-    if (chunk < block_size) {
+    if (chunk < QK8_0) {
         matmul_deq_4row(xout, x, qw);
         return;
     }
@@ -3256,9 +1026,9 @@ static void HOT_KERNEL matmul_deq_16row(float* xout, const float* x, const Quant
         for (int c0 = 0; c0 < n; c0 += chunk) {
             int cn = n - c0;
             if (cn > chunk) cn = chunk;
-            size_t boff = (size_t)(c0 / block_size) * type_size;
+            size_t boff = (size_t)(c0 / QK8_0) * Q8_0_BLOCK_SIZE;
             for (int r = 0; r < 16; r++) {
-                dfunc(data + (size_t)(i + r) * row_size + boff, buf + r * cn, cn);
+                dequantize_row_q8_0(data + (size_t)(i + r) * row_size + boff, buf + r * cn, cn);
             }
             const float* xc = x + c0;
             for (int j = 0; j < cn; j++) {
@@ -3309,12 +1079,11 @@ static void HOT_KERNEL matmul_deq_16row(float* xout, const float* x, const Quant
 }
 
 // Optimized single-token matmul: dequantize 4 weight rows, flat dot product sharing x reads
-void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw) {
+static void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw) {
     int d = qw->rows;
     int n = qw->cols;
     size_t row_size = qw->row_size;
     const char* data = (const char*)qw->data;
-    deq_row_func dfunc = qw->deq_func;
 
     int ngroups = d / 4;
     int g;
@@ -3323,10 +1092,10 @@ void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw) {
         int i = g * 4;
         float* buf = deq_buf + omp_get_thread_num() * deq_buf_stride;
 
-        dfunc(data + (size_t)i * row_size, buf, n);
-        dfunc(data + (size_t)(i + 1) * row_size, buf + n, n);
-        dfunc(data + (size_t)(i + 2) * row_size, buf + 2 * n, n);
-        dfunc(data + (size_t)(i + 3) * row_size, buf + 3 * n, n);
+        dequantize_row_q8_0(data + (size_t)i * row_size, buf, n);
+        dequantize_row_q8_0(data + (size_t)(i + 1) * row_size, buf + n, n);
+        dequantize_row_q8_0(data + (size_t)(i + 2) * row_size, buf + 2 * n, n);
+        dequantize_row_q8_0(data + (size_t)(i + 3) * row_size, buf + 3 * n, n);
 
         float s0 = 0, s1 = 0, s2 = 0, s3 = 0;
         for (int j = 0; j < n; j++) {
@@ -3344,25 +1113,24 @@ void matmul_deq_4row(float* xout, const float* x, const QuantizedTensor* qw) {
 
     for (int r = ngroups * 4; r < d; r++) {
         float* buf = deq_buf;
-        dfunc(data + (size_t)r * row_size, buf, n);
+        dequantize_row_q8_0(data + (size_t)r * row_size, buf, n);
         float s = 0;
         for (int j = 0; j < n; j++) s += buf[j] * x[j];
         xout[r] = s;
     }
 }
 
-// Batch matmul used by matmul_rows8_batch for the rows left over after its
+// Batch matmul used by matmul_quantized_batch for the rows left over after its
 // 8-row groups and when the per-thread deq_buf cannot hold one of its chunks:
 // dequantize 4 rows once, 4-token sharing dot product
 // (16 independent multiply-accumulate chains, one per row and token; each chain
 // is the same sequential sum += w * x as the single-token kernels)
-void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* qw,
-                           int batch_size, int in_stride, int out_stride) {
+static void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* qw,
+                                  int batch_size, int in_stride, int out_stride) {
     int d = qw->rows;
     int n = qw->cols;
     size_t row_size = qw->row_size;
     const char* data = (const char*)qw->data;
-    deq_row_func dfunc = qw->deq_func;
 
     int ngroups = d / 4;
     int g;
@@ -3371,10 +1139,10 @@ void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* q
         int i = g * 4;
         float* buf = deq_buf + omp_get_thread_num() * deq_buf_stride;
 
-        dfunc(data + (size_t)i * row_size, buf, n);
-        dfunc(data + (size_t)(i + 1) * row_size, buf + n, n);
-        dfunc(data + (size_t)(i + 2) * row_size, buf + 2 * n, n);
-        dfunc(data + (size_t)(i + 3) * row_size, buf + 3 * n, n);
+        dequantize_row_q8_0(data + (size_t)i * row_size, buf, n);
+        dequantize_row_q8_0(data + (size_t)(i + 1) * row_size, buf + n, n);
+        dequantize_row_q8_0(data + (size_t)(i + 2) * row_size, buf + 2 * n, n);
+        dequantize_row_q8_0(data + (size_t)(i + 3) * row_size, buf + 3 * n, n);
 
         int b = 0;
         for (; b + 3 < batch_size; b += 4) {
@@ -3431,7 +1199,7 @@ void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* q
 
     for (int r = ngroups * 4; r < d; r++) {
         float* buf = deq_buf;
-        dfunc(data + (size_t)r * row_size, buf, n);
+        dequantize_row_q8_0(data + (size_t)r * row_size, buf, n);
         int b = 0;
         for (; b + 2 < batch_size; b += 3) {
             const float* x0 = x + b * in_stride;
@@ -3453,87 +1221,6 @@ void matmul_deq_batch_4row(float* xout, const float* x, const QuantizedTensor* q
             float s = 0;
             for (int j = 0; j < n; j++) s += buf[j] * xb[j];
             xout[b * out_stride + r] = s;
-        }
-    }
-}
-
-// Quantized matmul using pre-quantized input (avoids redundant quantization)
-// Call quantize_row_q8_0(x, q8_buf, n) once, then call this for multiple weight matrices
-void matmul_quantized_preq8(float* xout, const QuantizedTensor* qw) {
-    int d = qw->rows;
-    int n = qw->cols;
-    size_t row_size = qw->row_size;
-    const char* data = (const char*)qw->data;
-    cached_q8_func q8_func = qw->q8_func;
-
-    // Block-32 formats: 4-row kernel over unpacked int8 weights
-    int has_min;
-    unpack_b32_func unpack = deq_buf ? get_unpack_b32_func(qw->type, &has_min) : NULL;
-    if (unpack) {
-        matmul_b32_q8_0(xout, qw, q8_buf, unpack, has_min);
-        return;
-    }
-
-    int i;
-    #pragma omp parallel for private(i)
-    for (i = 0; i < d; i++) {
-        const void* row = data + i * row_size;
-        xout[i] = q8_func(q8_buf, row, n);
-    }
-}
-
-// Batched matmul: read each weight row once, compute dot products for all batch elements
-void HOT_KERNEL matmul_quantized_batch(float* xout, const float* x, const QuantizedTensor* qw,
-                            int batch_size, int in_stride, int out_stride,
-                            block_q8_0* q8_bufs, int q8_stride) {
-    // Dequantizable types (Q8_0, K-quants) and float formats (F16, BF16, F32):
-    // 8 rows x 8 tokens per pass
-    if ((qw->deq_func || qw->rows4_func) && deq_buf) {
-        matmul_rows8_batch(xout, x, qw, batch_size, in_stride, out_stride);
-        return;
-    }
-
-    int d = qw->rows;
-    int n = qw->cols;
-    size_t row_size = qw->row_size;
-    const char* data = (const char*)qw->data;
-
-    cached_q8_func q8_func = qw->q8_func;
-    if (q8_func) {
-        // Quantize all batch inputs to Q8_0
-        for (int b = 0; b < batch_size; b++) {
-            quantize_row_q8_0(x + b * in_stride, q8_bufs + b * q8_stride, n);
-        }
-        // Block-32 formats: unpack each 4-row group once for the whole batch
-        int has_min;
-        unpack_b32_func unpack = deq_buf ? get_unpack_b32_func(qw->type, &has_min) : NULL;
-        if (unpack) {
-            matmul_b32_q8_0_batch(xout, qw, batch_size, out_stride, q8_bufs, q8_stride, unpack, has_min);
-            return;
-        }
-        // Read each weight row once, compute all batch dot products
-        int i;
-        #pragma omp parallel for private(i)
-        for (i = 0; i < d; i++) {
-            const void* row = data + i * row_size;
-            for (int b = 0; b < batch_size; b++) {
-                xout[b * out_stride + i] = q8_func(q8_bufs + b * q8_stride, row, n);
-            }
-        }
-    } else {
-        cached_dot_func dot_func = qw->dot_func;
-        if (!dot_func) {
-            fprintf(stderr, "Unsupported quantization type in matmul: %d\n", qw->type);
-            exit(1);
-        }
-
-        int i;
-        #pragma omp parallel for private(i)
-        for (i = 0; i < d; i++) {
-            const void* row = data + i * row_size;
-            for (int b = 0; b < batch_size; b++) {
-                xout[b * out_stride + i] = dot_func(x + b * in_stride, row, n);
-            }
         }
     }
 }
@@ -4093,7 +1780,7 @@ void free_tracked_allocation(float* ptr) {
     free(ptr);
 }
 
-// Load tensor as dequantized float (for small tensors like norms and embeddings)
+// Load an F32 tensor (the small ones: norms and RoPE factors)
 float* load_tensor_float(GGUFFile* gguf, const char* name, int expected_elements) {
     GGUFTensor* tensor = find_gguf_tensor(gguf, name);
     if (!tensor) {
@@ -4112,18 +1799,10 @@ float* load_tensor_float(GGUFFile* gguf, const char* name, int expected_elements
                 name, (unsigned long long)n_elements, expected_elements);
     }
 
-    // Dequantize if needed
-    float* data;
-    if (tensor->type == GGML_TYPE_F32) {
-        // Already float32, just copy
-        data = malloc(n_elements * sizeof(float));
-        if (data) {
-            memcpy(data, tensor->data, n_elements * sizeof(float));
-            track_allocation(data);
-        }
-    } else {
-        data = dequantize_tensor(tensor->data, n_elements, tensor->type);
-        if (data) track_allocation(data);
+    float* data = malloc(n_elements * sizeof(float));
+    if (data) {
+        memcpy(data, tensor->data, n_elements * sizeof(float));
+        track_allocation(data);
     }
 
     return data;
@@ -4134,15 +1813,9 @@ float* load_tensor_float(GGUFFile* gguf, const char* name, int expected_elements
 int load_tensor_quantized(GGUFFile* gguf, const char* name, QuantizedTensor* qt, int rows, int cols) {
     GGUFTensor* tensor = find_gguf_tensor(gguf, name);
     if (!tensor) {
-        fprintf(stderr, "Warning: tensor not found: %s\n", name);
+        fprintf(stderr, "Tensor not found: %s\n", name);
         qt->data = NULL;
         return 0;
-    }
-
-    // Calculate total elements
-    uint64_t n_elements = 1;
-    for (uint32_t i = 0; i < tensor->n_dims; i++) {
-        n_elements *= tensor->ne[i];
     }
 
     // Verify dimensions match GGUF tensor (GGUF: ne[0]=cols, ne[1]=rows)
@@ -4157,21 +1830,14 @@ int load_tensor_quantized(GGUFFile* gguf, const char* name, QuantizedTensor* qt,
 
     // Store quantized data directly - points into mmap'd file!
     qt->data = tensor->data;
-    qt->type = tensor->type;
-    qt->n_elements = (int)n_elements;
     qt->rows = rows;
     qt->cols = cols;
-    // Cache per-tensor dispatch values to avoid re-lookup in matmul
-    qt->row_size = get_row_size(cols, tensor->type);
-    qt->q8_func = get_vec_dot_q8_func(tensor->type);
-    qt->dot_func = get_vec_dot_func(tensor->type);
-    qt->deq_func = get_deq_row_func(tensor->type);
-    qt->rows4_func = get_rows4_func(tensor->type, cols);
+    qt->row_size = (size_t)(cols / QK8_0) * Q8_0_BLOCK_SIZE;
 
     return 1;
 }
 
-// Load layer-specific tensor as dequantized float
+// Load layer-specific F32 tensor
 float* load_layer_tensor_float(GGUFFile* gguf, int layer, const char* suffix, int expected_elements) {
     char name[256];
     snprintf(name, sizeof(name), "blk.%d.%s", layer, suffix);
@@ -4192,6 +1858,15 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
     int q_dim = p->n_heads * head_size;  // total Q dimension
     int n_layers = p->n_layers;
 
+    // The matrices have to be Q8_0 and the vectors F32
+    for (uint64_t i = 0; i < gguf->n_tensors; i++) {
+        GGUFTensor* tensor = &gguf->tensors[i];
+        if (tensor->type != (tensor->n_dims > 1 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32)) {
+            fprintf(stderr, "Only Q8_0 models can be used: %s has another format\n", tensor->name);
+            return 0;
+        }
+    }
+
     // Token embeddings - keep quantized, dequantize on-demand per token
     GGUFTensor* emb_tensor = find_gguf_tensor(gguf, "token_embd.weight");
     if (!emb_tensor) {
@@ -4199,8 +1874,7 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
         return 0;
     }
     w->token_embedding_data = emb_tensor->data;
-    w->token_embedding_type = emb_tensor->type;
-    w->token_embedding_row_size = get_row_size(p->dim, emb_tensor->type);
+    w->token_embedding_row_size = (size_t)(p->dim / QK8_0) * Q8_0_BLOCK_SIZE;
 
     // RMS norm weights - small, keep as float
     w->rms_att_weight = malloc(n_layers * p->dim * sizeof(float));
@@ -4247,14 +1921,14 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
 
     // Load per-layer weights
     for (int l = 0; l < n_layers; l++) {
-        // Attention norm - small, dequantize
+        // Attention norm
         float* attn_norm = load_layer_tensor_float(gguf, l, "attn_norm.weight", p->dim);
         if (attn_norm) {
             memcpy(w->rms_att_weight + l * p->dim, attn_norm, p->dim * sizeof(float));
             free_tracked_allocation(attn_norm);
         }
 
-        // FFN norm - small, dequantize
+        // FFN norm
         float* ffn_norm = load_layer_tensor_float(gguf, l, "ffn_norm.weight", p->dim);
         if (ffn_norm) {
             memcpy(w->rms_ffn_weight + l * p->dim, ffn_norm, p->dim * sizeof(float));
@@ -4263,17 +1937,17 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
 
         // Q, K, V, O projections - KEEP QUANTIZED!
         // Weight matrices are (out_dim, in_dim) = (rows, cols)
-        load_layer_tensor_quantized(gguf, l, "attn_q.weight", &w->wq[l], q_dim, p->dim);
-        load_layer_tensor_quantized(gguf, l, "attn_k.weight", &w->wk[l], kv_dim, p->dim);
-        load_layer_tensor_quantized(gguf, l, "attn_v.weight", &w->wv[l], kv_dim, p->dim);
-        load_layer_tensor_quantized(gguf, l, "attn_output.weight", &w->wo[l], p->dim, q_dim);
+        if (!load_layer_tensor_quantized(gguf, l, "attn_q.weight", &w->wq[l], q_dim, p->dim)) return 0;
+        if (!load_layer_tensor_quantized(gguf, l, "attn_k.weight", &w->wk[l], kv_dim, p->dim)) return 0;
+        if (!load_layer_tensor_quantized(gguf, l, "attn_v.weight", &w->wv[l], kv_dim, p->dim)) return 0;
+        if (!load_layer_tensor_quantized(gguf, l, "attn_output.weight", &w->wo[l], p->dim, q_dim)) return 0;
 
         // FFN weights - KEEP QUANTIZED!
-        load_layer_tensor_quantized(gguf, l, "ffn_gate.weight", &w->w1[l], p->hidden_dim, p->dim);
-        load_layer_tensor_quantized(gguf, l, "ffn_down.weight", &w->w2[l], p->dim, p->hidden_dim);
-        load_layer_tensor_quantized(gguf, l, "ffn_up.weight", &w->w3[l], p->hidden_dim, p->dim);
+        if (!load_layer_tensor_quantized(gguf, l, "ffn_gate.weight", &w->w1[l], p->hidden_dim, p->dim)) return 0;
+        if (!load_layer_tensor_quantized(gguf, l, "ffn_down.weight", &w->w2[l], p->dim, p->hidden_dim)) return 0;
+        if (!load_layer_tensor_quantized(gguf, l, "ffn_up.weight", &w->w3[l], p->hidden_dim, p->dim)) return 0;
 
-        // Load Gemma3-specific per-layer weights (small, dequantize)
+        // Load Gemma3-specific per-layer weights
         if (p->is_gemma3) {
             float* q_norm = load_layer_tensor_float(gguf, l, "attn_q_norm.weight", head_size);
             float* k_norm = load_layer_tensor_float(gguf, l, "attn_k_norm.weight", head_size);
@@ -4301,7 +1975,7 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
         }
     }
 
-    // Final norm - small, dequantize
+    // Final norm
     w->rms_final_weight = load_tensor_float(gguf, "output_norm.weight", p->dim);
     if (find_gguf_tensor(gguf, "rope_freqs.weight")) {
         w->rope_factors = load_tensor_float(gguf, "rope_freqs.weight", head_size / 2);
@@ -4310,25 +1984,16 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
     // Output projection (may be tied to embeddings)
     GGUFTensor* output_tensor = find_gguf_tensor(gguf, "output.weight");
     if (output_tensor) {
-        // Load as quantized tensor
         load_tensor_quantized(gguf, "output.weight", &w->wcls, p->vocab_size, p->dim);
-
-
     } else {
         // Use tied embeddings - reference the same quantized embedding data
         if (debug_mode) {
             printf("Using tied embeddings for output projection\n");
         }
         w->wcls.data = w->token_embedding_data;
-        w->wcls.type = w->token_embedding_type;
-        w->wcls.n_elements = p->vocab_size * p->dim;
         w->wcls.rows = p->vocab_size;
         w->wcls.cols = p->dim;
-        w->wcls.row_size = get_row_size(p->dim, w->token_embedding_type);
-        w->wcls.q8_func = get_vec_dot_q8_func(w->token_embedding_type);
-        w->wcls.dot_func = get_vec_dot_func(w->token_embedding_type);
-        w->wcls.deq_func = get_deq_row_func(w->token_embedding_type);
-        w->wcls.rows4_func = get_rows4_func(w->token_embedding_type, p->dim);
+        w->wcls.row_size = w->token_embedding_row_size;
     }
 
     return 1;
@@ -4448,7 +2113,7 @@ void HOT_KERNEL transformer(int token, int pos, Config* p, RunState* s, Transfor
     // GGUF stores embeddings with ne=[dim, vocab_size], meaning shape (vocab_size, dim) in row-major
     // Each token's embedding is contiguous in quantized form
     const char* emb_row = (const char*)w->token_embedding_data + token * w->token_embedding_row_size;
-    dequantize_row(x, emb_row, dim, w->token_embedding_type);
+    dequantize_row_q8_0(emb_row, x, dim);
 
     // forward all the layers
     for (int l = 0; l < p->n_layers; l++) {
@@ -4461,17 +2126,9 @@ void HOT_KERNEL transformer(int token, int pos, Config* p, RunState* s, Transfor
         }
 
         // qkv matmuls for this position - using quantized weights
-        // Quantize input once and reuse for Q, K, V (avoids 2 redundant quantizations)
-        if (w->wq[l].q8_func && q8_buf && !w->wq[l].deq_func) {
-            quantize_row_q8_0(s->xb, q8_buf, w->wq[l].cols);
-            matmul_quantized_preq8(s->q, &w->wq[l]);
-            matmul_quantized_preq8(s->k, &w->wk[l]);
-            matmul_quantized_preq8(s->v, &w->wv[l]);
-        } else {
-            matmul_quantized(s->q, s->xb, &w->wq[l]);
-            matmul_quantized(s->k, s->xb, &w->wk[l]);
-            matmul_quantized(s->v, s->xb, &w->wv[l]);
-        }
+        matmul_quantized(s->q, s->xb, &w->wq[l]);
+        matmul_quantized(s->k, s->xb, &w->wk[l]);
+        matmul_quantized(s->v, s->xb, &w->wv[l]);
 
         // Gemma3: Apply per-head Q and K normalization after projection
         if (p->is_gemma3 && w->attn_q_norm && w->attn_k_norm) {
@@ -4619,15 +2276,8 @@ void HOT_KERNEL transformer(int token, int pos, Config* p, RunState* s, Transfor
 
         // Now for FFN in PyTorch we have: self.w2(F.silu(self.w1(x)) * self.w3(x))
         // first calculate self.w1(x) and self.w3(x) - using quantized weights
-        // Quantize input once and reuse for gate and up (avoids 1 redundant quantization)
-        if (w->w1[l].q8_func && q8_buf && !w->w1[l].deq_func) {
-            quantize_row_q8_0(s->xb, q8_buf, w->w1[l].cols);
-            matmul_quantized_preq8(s->hb, &w->w1[l]);
-            matmul_quantized_preq8(s->hb2, &w->w3[l]);
-        } else {
-            matmul_quantized(s->hb, s->xb, &w->w1[l]);
-            matmul_quantized(s->hb2, s->xb, &w->w3[l]);
-        }
+        matmul_quantized(s->hb, s->xb, &w->w1[l]);
+        matmul_quantized(s->hb2, s->xb, &w->w3[l]);
 
         // Gemma3 uses GeGLU activation: gelu(gate) * up
         // hb = w1(x) = ffn_gate(x) = gate
@@ -4711,8 +2361,6 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
     float* bv  = s->batch_v;
     float* bhb = s->batch_hb;
     float* bhb2 = s->batch_hb2;
-    block_q8_0* bq8 = s->batch_q8;
-    int q8_stride = s->batch_q8_stride;
 
     rope_fill(s, start_pos + batch_size);
 
@@ -4720,7 +2368,7 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
     for (int b = 0; b < batch_size; b++) {
         int tok = tokens[start_pos + b];
         const char* emb_row = (const char*)w->token_embedding_data + tok * w->token_embedding_row_size;
-        dequantize_row(bx + b * dim, emb_row, dim, w->token_embedding_type);
+        dequantize_row_q8_0(emb_row, bx + b * dim, dim);
     }
 
     // Forward all layers
@@ -4746,28 +2394,10 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
 
         // Batch QKV matmuls - read weights once, compute for all batch elements
         if (!kv_only) {
-            matmul_quantized_batch(bq, bxb, &w->wq[l], batch_size, max_dim, q_dim, bq8, q8_stride);
+            matmul_quantized_batch(bq, bxb, &w->wq[l], batch_size, max_dim, q_dim);
         }
-        matmul_quantized_batch(bk, bxb, &w->wk[l], batch_size, max_dim, kv_dim, bq8, q8_stride);
-        matmul_quantized_batch(bv, bxb, &w->wv[l], batch_size, max_dim, kv_dim, bq8, q8_stride);
-
-        if (last_logits) {
-            // transformer() quantizes xb once and multiplies Q, K and V with the
-            // integer kernels whenever wq is a block-32 format, a Q8_0 wk/wv
-            // included; the batch dispatches every matrix on its own type. The
-            // last token takes that path for the matrices that differ, so its KV
-            // entries and its logits match transformer()'s bit for bit.
-            int bl = batch_size - 1;
-            if (w->wq[l].q8_func && q8_buf && !w->wq[l].deq_func) {
-                int q8_k = get_unpack_b32_func(w->wk[l].type, &(int){0}) == NULL;
-                int q8_v = get_unpack_b32_func(w->wv[l].type, &(int){0}) == NULL;
-                if (q8_k || q8_v) {
-                    quantize_row_q8_0(bxb + bl * max_dim, q8_buf, w->wq[l].cols);
-                    if (q8_k) matmul_quantized_preq8(bk + bl * kv_dim, &w->wk[l]);
-                    if (q8_v) matmul_quantized_preq8(bv + bl * kv_dim, &w->wv[l]);
-                }
-            }
-        }
+        matmul_quantized_batch(bk, bxb, &w->wk[l], batch_size, max_dim, kv_dim);
+        matmul_quantized_batch(bv, bxb, &w->wv[l], batch_size, max_dim, kv_dim);
 
         // Per-token: QK norms, RoPE, KV cache write, attention
         int is_swa_layer = (p->swa_pattern > 0) && (l % p->swa_pattern < p->swa_pattern - 1);
@@ -4900,7 +2530,7 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
         }
 
         // Batch wo matmul
-        matmul_quantized_batch(bxb2, bxb, &w->wo[l], batch_size, max_dim, dim, bq8, q8_stride);
+        matmul_quantized_batch(bxb2, bxb, &w->wo[l], batch_size, max_dim, dim);
 
         // Gemma3: post-attention norm
         if (p->is_gemma3 && w->attn_post_norm) {
@@ -4920,16 +2550,8 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
         }
 
         // Batch FFN gate and up matmuls
-        matmul_quantized_batch(bhb, bxb, &w->w1[l], batch_size, max_dim, hidden_dim, bq8, q8_stride);
-        matmul_quantized_batch(bhb2, bxb, &w->w3[l], batch_size, max_dim, hidden_dim, bq8, q8_stride);
-
-        if (last_logits && w->w1[l].q8_func && q8_buf && !w->w1[l].deq_func
-            && get_unpack_b32_func(w->w3[l].type, &(int){0}) == NULL) {
-            // Same for w3 when w1 is block-32 and w3 is not (see the QKV note)
-            int bl = batch_size - 1;
-            quantize_row_q8_0(bxb + bl * max_dim, q8_buf, w->w1[l].cols);
-            matmul_quantized_preq8(bhb2 + bl * hidden_dim, &w->w3[l]);
-        }
+        matmul_quantized_batch(bhb, bxb, &w->w1[l], batch_size, max_dim, hidden_dim);
+        matmul_quantized_batch(bhb2, bxb, &w->w3[l], batch_size, max_dim, hidden_dim);
 
         // Per-token activation
         if (p->is_gemma3) {
@@ -4957,7 +2579,7 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
         }
 
         // Batch FFN down matmul
-        matmul_quantized_batch(bxb, bhb, &w->w2[l], batch_size, hidden_dim, max_dim, bq8, q8_stride);
+        matmul_quantized_batch(bxb, bhb, &w->w2[l], batch_size, hidden_dim, max_dim);
 
         // Gemma3: post-FFN norm
         if (p->is_gemma3 && w->ffn_post_norm) {
@@ -6361,7 +3983,6 @@ static void free_all(void) {
 
     free_run_state(&state);
     free(run_scratch);
-    free(q8_buf);
     free(deq_buf);
     free_tokenizer();
 
@@ -6641,21 +4262,20 @@ int main(int argc, char *argv[]) {
         exit(1);
     }
 
-    // Allocate Q8_0 buffer for quantized input matmul optimization
-    // Size: max input dimension (max of dim, q_dim, hidden_dim) in Q8_0 blocks
+    // Per-thread dequantize buffer: 4 rows * max_cols floats per thread
     {
         int head_size = config.head_dim > 0 ? config.head_dim : config.dim / config.n_heads;
         int q_dim = config.n_heads * head_size;
         int max_input = config.dim;
         if (q_dim > max_input) max_input = q_dim;
         if (config.hidden_dim > max_input) max_input = config.hidden_dim;
-        int q8_buf_size = (max_input + QK8_0 - 1) / QK8_0;
-        q8_buf = (block_q8_0*)calloc(q8_buf_size, sizeof(block_q8_0));
-
-        // Per-thread dequantize buffer: 4 rows * max_cols floats per thread
         int num_threads = omp_get_max_threads();
         deq_buf_stride = 4 * max_input;
         deq_buf = (float*)calloc((size_t)num_threads * deq_buf_stride, sizeof(float));
+        if (!deq_buf) {
+            fprintf(stderr, "malloc failed!\n");
+            exit(1);
+        }
     }
 
     // Pre-allocate top-k sampling buffers (avoids repeated stack allocation per token)

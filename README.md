@@ -61,7 +61,7 @@ When the prompt doesn't fit in the context (or in `-max_tokens`), nothing is gen
 
 ## Running in Node.js
 
-The JavaScript engine runs Q8_0 models. For the other quantizations, use the C engine.
+Both engines run Q8_0 models only.
 
 - Step 1: Load a model
 
@@ -269,8 +269,6 @@ In both versions, the gear icon opens the settings: the theme (automatic, light 
 | Cancel editing    |     Escape     |      Escape      |     Escape      |
 
 ## Author's Notes
-
-- Using quantizations below Q4 is generally discouraged because the loss in logic and coherence makes them nearly unusable for most tasks.
 
 - The C engine gives back to the system the memory that it will not read again while it replies. The saving grows with the length of the conversation in Gemma models: with a prompt of about 1,700 tokens, the memory used by the engine, apart from the model file, peaks at about 20 MB instead of 39 MB. On Windows most of it is kept until the end.
 
