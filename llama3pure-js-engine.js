@@ -2175,7 +2175,7 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
   }
 }
 
-// Q8_0 matmul of the prefill in WebGL 2. The weights are not kept in the GPU:
+// Q8_0 matmul of the prefill in WebGL 2, or in WebGL 1 with the same shader. The weights are not kept in the GPU:
 // they go in chunks through one 8 MB texture. gpu: null = not created yet,
 // false = not available (the JavaScript kernels are used)
 var gpu = null
@@ -2183,22 +2183,25 @@ var gpu = null
 // One pixel: 4 rows (i) by one token (j). k: position in the row in words of 4
 // bytes; 17 words hold 64 weights and their 2 scales. x has zeros at the scales
 var GPU_SHADER =
-  "#version 300 es\n" +
   "precision highp float;precision highp int;" +
-  "uniform highp isampler2D w;uniform highp sampler2D x;uniform int n;out vec4 o;" +
-  "vec4 dots(ivec2 p,vec4 v){return vec4(dot(vec4(texelFetch(w,p,0)),v)," +
-  "dot(vec4(texelFetch(w,p+ivec2(0,1),0)),v)," +
-  "dot(vec4(texelFetch(w,p+ivec2(0,2),0)),v)," +
-  "dot(vec4(texelFetch(w,p+ivec2(0,3),0)),v));}" +
-  "float scale(ivec2 b){return unpackHalf2x16(uint((b.x&255)|((b.y&255)<<8))).x;}" +
-  "void main(){int i=int(gl_FragCoord.x)*4,j=int(gl_FragCoord.y);" +
-  "ivec2 p=ivec2((i>>10)*n,i&1023);o=vec4(0);" +
-  "for(int k=0;k<n;k+=17){vec4 a=vec4(0),b=vec4(0),s,t;" +
-  "for(int c=0;c<9;c++)a+=dots(p+ivec2(k+c,0),texelFetch(x,ivec2(k+c,j),0));" +
-  "for(int c=9;c<17;c++)b+=dots(p+ivec2(k+c,0),texelFetch(x,ivec2(k+c,j),0));" +
-  "for(int r=0;r<4;r++){s[r]=scale(texelFetch(w,p+ivec2(k,r),0).xy);" +
-  "t[r]=scale(texelFetch(w,p+ivec2(k+8,r),0).zw);}" +
-  "o+=a*s+b*t;}}"
+  "uniform sampler2D w;uniform sampler2D x;uniform int n;" +
+  "vec4 get(int k,int r){vec4 v=255.*texture2D(w," +
+  "(vec2(k,r)+.5)/vec2(2048,1024));return v-256.*step(127.5,v);}" +
+  "vec4 dots(int k,int r,vec4 v){return vec4(dot(get(k,r),v)," +
+  "dot(get(k,r+1),v),dot(get(k,r+2),v),dot(get(k,r+3),v));}" +
+  // FP16 to float
+  "float scale(vec2 b){b=floor(b+.5);b+=256.*(1.-step(0.,b));float h=b.x+256.*b.y," +
+  "e=floor(h/1024.);h-=e*1024.;" +
+  "return e>0.?(h+1024.)*exp2(e-25.):h*exp2(-24.);}" +
+  "void main(){int i=int(gl_FragCoord.x)*4,q=i/1024,r=i-q*1024,p=q*n;" +
+  "vec4 o=vec4(0);for(int k=0;k<2048;k+=17){if(k>=n)break;" +
+  "vec4 a=vec4(0),b=vec4(0);for(int c=0;c<17;c++){" +
+  "vec4 d=dots(p+k+c,r,texture2D(x,vec2((float(k+c)+.5)/2048.,gl_FragCoord.y/32.)));" +
+  "if(c<9)a+=d;else b+=d;}" +
+  "o+=a*vec4(scale(get(p+k,r).xy),scale(get(p+k,r+1).xy)," +
+  "scale(get(p+k,r+2).xy),scale(get(p+k,r+3).xy))" +
+  "+b*vec4(scale(get(p+k+8,r).zw),scale(get(p+k+8,r+1).zw)," +
+  "scale(get(p+k+8,r+2).zw),scale(get(p+k+8,r+3).zw));}gl_FragColor=o;}"
 
 function createGpu() {
   gpu = false
@@ -2206,8 +2209,15 @@ function createGpu() {
     return
   }
   var gl = new OffscreenCanvas(1, 1).getContext("webgl2")
-  if (!gl || !gl.getExtension("EXT_color_buffer_float")) {
-    return
+  // Format of the float textures
+  var float = gl && gl.getExtension("EXT_color_buffer_float") ? gl.RGBA32F : 0
+  if (!float) {
+    gl = new OffscreenCanvas(1, 1).getContext("webgl")
+    if (!gl || !gl.getExtension("OES_texture_float")) {
+      return
+    }
+    gl.getExtension("WEBGL_color_buffer_float")
+    float = gl.RGBA
   }
   function shader(type, source) {
     var sh = gl.createShader(type)
@@ -2215,30 +2225,31 @@ function createGpu() {
     gl.compileShader(sh)
     gl.attachShader(program, sh)
   }
-  function texture(unit, format, width, height) {
+  function texture(unit, format, type, width, height) {
     var t = gl.createTexture()
     gl.activeTexture(gl.TEXTURE0 + unit)
     gl.bindTexture(gl.TEXTURE_2D, t)
-    gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height)
+    gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, gl.RGBA, type, null)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
     return t
   }
   var program = gl.createProgram()
   // One triangle that covers the output
-  shader(
-    gl.VERTEX_SHADER,
-    "#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3:-1,gl_VertexID==2?3:-1,0,1);}"
-  )
+  shader(gl.VERTEX_SHADER, "attribute vec4 p;void main(){gl_Position=p;}")
   shader(gl.FRAGMENT_SHADER, GPU_SHADER)
   gl.linkProgram(program)
   if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
     return
   }
   gl.useProgram(program)
+  gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer())
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW)
+  gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0)
+  gl.enableVertexAttribArray(0)
   gl.uniform1i(gl.getUniformLocation(program, "w"), 0)
   gl.uniform1i(gl.getUniformLocation(program, "x"), 1)
-  var out = texture(2, gl.RGBA32F, 2048, PREFILL_BATCH_SIZE)
+  var out = texture(2, float, gl.FLOAT, 2048, PREFILL_BATCH_SIZE)
   gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer())
   gl.framebufferTexture2D(
     gl.FRAMEBUFFER,
@@ -2247,8 +2258,11 @@ function createGpu() {
     out,
     0
   )
-  texture(1, gl.RGBA32F, 2048, PREFILL_BATCH_SIZE)
-  texture(0, gl.RGBA8I, 2048, 1024)
+  texture(1, float, gl.FLOAT, 2048, PREFILL_BATCH_SIZE)
+  texture(0, gl.RGBA, gl.UNSIGNED_BYTE, 2048, 1024)
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    return
+  }
   gpu = {
     gl: gl,
     n: gl.getUniformLocation(program, "n"),
@@ -2299,9 +2313,9 @@ function matmulQ8_0Gpu(outs, xs, qw, count) {
         0,
         words,
         h,
-        gl.RGBA_INTEGER,
-        gl.BYTE,
-        new Int8Array(ggufData, qw.dataOffset + (i + r) * qw.rowSize, h * qw.rowSize)
+        gl.RGBA,
+        gl.UNSIGNED_BYTE,
+        new Uint8Array(ggufData, qw.dataOffset + (i + r) * qw.rowSize, h * qw.rowSize)
       )
     }
     gl.viewport(0, 0, n >> 2, count)
