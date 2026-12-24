@@ -2154,8 +2154,11 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
 
   var kind = qw.k.kind
   if (kind === 1) {
-    // Q8_0 through the Int32 row dequantizer
-    matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, deqRowQ8_0I32, qw.view)
+    // Q8_0 through WebGL (not with K-quants in the model, it does not fill their
+    // staging, nor for a few tokens) or the Int32 row dequantizer
+    if (weights.hasKQuant || batchSize < 8 || !matmulQ8_0Gpu(outs, xs, qw, batchSize)) {
+      matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, deqRowQ8_0I32, qw.view)
+    }
   } else if (kind === 3) {
     // K-quants and F16/BF16/F32
     matmulDeqBatch(outs, xs, xs64, stage, qw, batchSize, qw.k.deqRowFunc, qw.view)
@@ -2169,6 +2172,160 @@ function matmulQuantizedBatch(outs, xs, qw, batchSize, xs64, stage) {
         outs[b][i] = vecDotQ8_0(xs[b], rowOff, cols)
       }
     }
+  }
+}
+
+// Q8_0 matmul of the prefill in WebGL 2. The weights are not kept in the GPU:
+// they go in chunks through one 8 MB texture. gpu: null = not created yet,
+// false = not available (the JavaScript kernels are used)
+var gpu = null
+
+// One pixel: 4 rows (i) by one token (j). k: position in the row in words of 4
+// bytes; 17 words hold 64 weights and their 2 scales. x has zeros at the scales
+var GPU_SHADER =
+  "#version 300 es\n" +
+  "precision highp float;precision highp int;" +
+  "uniform highp isampler2D w;uniform highp sampler2D x;uniform int n;out vec4 o;" +
+  "vec4 dots(ivec2 p,vec4 v){return vec4(dot(vec4(texelFetch(w,p,0)),v)," +
+  "dot(vec4(texelFetch(w,p+ivec2(0,1),0)),v)," +
+  "dot(vec4(texelFetch(w,p+ivec2(0,2),0)),v)," +
+  "dot(vec4(texelFetch(w,p+ivec2(0,3),0)),v));}" +
+  "float scale(ivec2 b){return unpackHalf2x16(uint((b.x&255)|((b.y&255)<<8))).x;}" +
+  "void main(){int i=int(gl_FragCoord.x)*4,j=int(gl_FragCoord.y);" +
+  "ivec2 p=ivec2((i>>10)*n,i&1023);o=vec4(0);" +
+  "for(int k=0;k<n;k+=17){vec4 a=vec4(0),b=vec4(0),s,t;" +
+  "for(int c=0;c<9;c++)a+=dots(p+ivec2(k+c,0),texelFetch(x,ivec2(k+c,j),0));" +
+  "for(int c=9;c<17;c++)b+=dots(p+ivec2(k+c,0),texelFetch(x,ivec2(k+c,j),0));" +
+  "for(int r=0;r<4;r++){s[r]=scale(texelFetch(w,p+ivec2(k,r),0).xy);" +
+  "t[r]=scale(texelFetch(w,p+ivec2(k+8,r),0).zw);}" +
+  "o+=a*s+b*t;}}"
+
+function createGpu() {
+  gpu = false
+  if (typeof OffscreenCanvas === "undefined") {
+    return
+  }
+  var gl = new OffscreenCanvas(1, 1).getContext("webgl2")
+  if (!gl || !gl.getExtension("EXT_color_buffer_float")) {
+    return
+  }
+  function shader(type, source) {
+    var sh = gl.createShader(type)
+    gl.shaderSource(sh, source)
+    gl.compileShader(sh)
+    gl.attachShader(program, sh)
+  }
+  function texture(unit, format, width, height) {
+    var t = gl.createTexture()
+    gl.activeTexture(gl.TEXTURE0 + unit)
+    gl.bindTexture(gl.TEXTURE_2D, t)
+    gl.texStorage2D(gl.TEXTURE_2D, 1, format, width, height)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST)
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+    return t
+  }
+  var program = gl.createProgram()
+  // One triangle that covers the output
+  shader(
+    gl.VERTEX_SHADER,
+    "#version 300 es\nvoid main(){gl_Position=vec4(gl_VertexID==1?3:-1,gl_VertexID==2?3:-1,0,1);}"
+  )
+  shader(gl.FRAGMENT_SHADER, GPU_SHADER)
+  gl.linkProgram(program)
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) {
+    return
+  }
+  gl.useProgram(program)
+  gl.uniform1i(gl.getUniformLocation(program, "w"), 0)
+  gl.uniform1i(gl.getUniformLocation(program, "x"), 1)
+  var out = texture(2, gl.RGBA32F, 2048, PREFILL_BATCH_SIZE)
+  gl.bindFramebuffer(gl.FRAMEBUFFER, gl.createFramebuffer())
+  gl.framebufferTexture2D(
+    gl.FRAMEBUFFER,
+    gl.COLOR_ATTACHMENT0,
+    gl.TEXTURE_2D,
+    out,
+    0
+  )
+  texture(1, gl.RGBA32F, 2048, PREFILL_BATCH_SIZE)
+  texture(0, gl.RGBA8I, 2048, 1024)
+  gpu = {
+    gl: gl,
+    n: gl.getUniformLocation(program, "n"),
+    // Input and results, used at different moments
+    buf: new Float32Array(2048 * 4 * PREFILL_BATCH_SIZE)
+  }
+}
+
+// Returns false when it cannot be used: the JavaScript kernels do the work
+function matmulQ8_0Gpu(outs, xs, qw, count) {
+  if (gpu === null) {
+    createGpu()
+  }
+  var rows = qw.rows
+  var words = qw.rowSize >> 2
+  if (!gpu || (rows & 3) !== 0 || words > 2048) {
+    return false
+  }
+  var gl = gpu.gl
+  var buf = gpu.buf
+  // Inputs at the place of their weights: 2 bytes of scale, 32 weights, ...
+  for (var b = 0; b < count; b = b + 1) {
+    var o = b * words * 4
+    var x = xs[b]
+    for (var j = 0; j < qw.cols; j = j + 32) {
+      buf[o] = 0
+      buf[o + 1] = 0
+      for (var k = 0; k < 32; k = k + 1) {
+        buf[o + 2 + k] = x[j + k]
+      }
+      o = o + 34
+    }
+  }
+  gl.activeTexture(gl.TEXTURE1)
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, words, count, gl.RGBA, gl.FLOAT, buf)
+  gl.activeTexture(gl.TEXTURE0)
+  gl.uniform1i(gpu.n, words)
+  // Rows in strips of 1024, side by side in the texture
+  var step = Math.min(8, Math.floor(2048 / words)) * 1024
+  for (var i = 0; i < rows; i = i + step) {
+    var n = Math.min(step, rows - i)
+    for (var r = 0; r < n; r = r + 1024) {
+      var h = Math.min(1024, n - r)
+      gl.texSubImage2D(
+        gl.TEXTURE_2D,
+        0,
+        (r >> 10) * words,
+        0,
+        words,
+        h,
+        gl.RGBA_INTEGER,
+        gl.BYTE,
+        new Int8Array(ggufData, qw.dataOffset + (i + r) * qw.rowSize, h * qw.rowSize)
+      )
+    }
+    gl.viewport(0, 0, n >> 2, count)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    gl.readPixels(0, 0, n >> 2, count, gl.RGBA, gl.FLOAT, buf)
+    if (gl.isContextLost()) {
+      gpu = false
+      return false
+    }
+    for (var b = 0; b < count; b = b + 1) {
+      outs[b].set(buf.subarray(b * n, (b + 1) * n), i)
+    }
+  }
+  return true
+}
+
+// The GPU memory is only used while a prompt is read
+function freeGpu() {
+  if (gpu) {
+    var lose = gpu.gl.getExtension("WEBGL_lose_context")
+    if (lose) {
+      lose.loseContext()
+    }
+    gpu = null
   }
 }
 
@@ -5588,6 +5745,7 @@ function generate(chatHistory) {
   // Prefill is over - single-token generation doesn't touch the batch
   // buffers, so release ~2.5 MB for the generation phase.
   freeBatchBuffers(state)
+  freeGpu()
 
   for (var step = pos; step < effectiveMaxTokens; step = step + 1) {
     transformer(token, pos, pos >= numPromptTokens - 1)

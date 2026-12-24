@@ -71,6 +71,7 @@ The engine has no user-facing text. Error situations are reported as data (for e
 
 - Prefill: a row dequantizer per format fills a small Float64 buffer, and a tile kernel multiplies 4 rows by 3 tokens per pass.
 - Single token: fused kernels per format read the quantized weights as 32-bit words and process several rows per pass.
+- Prefill of Q8_0 models with WebGL 2: `matmulQ8_0Gpu` computes the matmuls of a batch in the GPU, only in a Web Worker, for batches of 8 tokens or more and in models without K-quant or float matrices. The weights are not kept in the GPU: they are copied in chunks through one 8 MB texture, because a whole copy would double the memory of the model. `createGpu` prepares WebGL on first use and `freeGpu` releases it when the prefill ends. When WebGL 2 is not available, the JavaScript kernels above are used. The attention and the single-token matmuls always run in JavaScript: copying the weights for one token costs more than it saves. `node tests.js perf` runs in Node.js, so it does not measure this path: test it in a browser. In Chrome it uses about 250 MB more of RAM while the prompt is read.
 
 **Between calls.** The KV cache is kept after a reply. On the next `generate`, the positions whose tokens match the start of the new prompt are reused, so a chat does not recompute its whole history every turn. With Q8_0 layer matrices only the positions written by the prefill are reused.
 
