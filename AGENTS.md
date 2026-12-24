@@ -92,6 +92,8 @@ That runs `gcc -O3 -o llama3pure llama3pure-c-engine.c -lm`. On Windows the READ
 
 **Kernels.** The matrix kernels are written in portable C so the compiler can vectorize them: rows are dequantized in interleaved groups and multiplied by several tokens at once in the prefill, and the last prompt token is computed inside the last prefill batch. No compiler-specific intrinsics headers are used.
 
+**Memory.** The model file is mapped, not copied. The KV cache and the RoPE tables are reserved for the whole context, but only the pages that are written take RAM. `release_pages` gives back to the system the whole pages that will not be read again, by mapping untouched ones over them, so the block they belong to stays valid. It is used every 64 positions (`RELEASE_INTERVAL`) for the RoPE rows of the past positions and, in the local layers of Gemma, for the keys and values that left the sliding window (`release_past`); after the prefill, for the part of the scratch block that the logits do not use; and once the prompt is tokenized, for the vocabulary offsets, of which one of every 32 is kept (`VOCAB_STRIDE`, read by `generated_token`). Position `n` of the cache is always in the same place: the kernels do not know that older pages were released. On Windows `release_pages` does nothing.
+
 After any change to this file, rebuild with `make llama3pure` and test with that binary.
 
 ## Web client (`llama3pure-web-demo.htm`)
@@ -99,7 +101,7 @@ After any change to this file, rebuild with `make llama3pure` and test with that
 A single-page chat application in one file, with its styles and script inside, written in ES5.
 
 - It creates a Web Worker from `llama3pure-js-engine.js`, so it must be served by a web server next to that file.
-- The model is chosen from disk (read with `FileReader`) or downloaded from a URL in chunks with `XMLHttpRequest` range requests. The `ArrayBuffer` is transferred to the worker, not copied.
+- The model is chosen from disk (read with `FileReader`) or downloaded from a URL in chunks with `XMLHttpRequest` range requests. The `ArrayBuffer` is transferred to the worker, not copied. Every downloaded chunk is released as soon as it is copied into the final buffer (`freeBuffer`), without waiting for the garbage collector.
 - It keeps the chat history, sends it whole with every `generate` message and renders the reply while the `token` messages arrive (Markdown to HTML, code blocks with a copy button). Several spaces between two words are shown as one, except in the code and in the indentation of the lines; the history keeps the reply as the model wrote it.
 - A reply can be regenerated, alternative replies can be browsed, and the last prompt can be edited.
 - The settings (gear icon) hold the theme and the context size, which can be changed until a model is loaded.
