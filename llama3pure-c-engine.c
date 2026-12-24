@@ -220,6 +220,7 @@ typedef struct {
     int vocab_size;    // vocabulary size
     int seq_len;       // max sequence length
     float rope_theta;  // RoPE theta base frequency (500000.0 for Llama 3, 1000000.0 for Gemma3)
+    float rope_scale;  // linear scaling of the positions, layers without a window (8.0 for Gemma3 4B)
     int head_dim;      // explicit head dimension (for Gemma3 where it differs from dim/n_heads)
     // Gemma3-specific parameters
     int is_gemma3;                    // flag to indicate Gemma3 architecture
@@ -272,6 +273,7 @@ typedef struct {
     QuantizedTensor* w3; // (layer) each: (hidden_dim, dim)
     // final rmsnorm - small, kept as float
     float* rms_final_weight; // (dim,)
+    float* rope_factors;     // (head_size / 2,) what divides every RoPE frequency (Llama 3.1 and 3.2), or NULL
     // (optional) classifier weights for the logits - QUANTIZED
     QuantizedTensor wcls;
 
@@ -356,7 +358,7 @@ static int num_weight_allocations = 0;
 static void* run_scratch = NULL;
 static size_t run_scratch_size = 0;
 
-void malloc_run_state(RunState* s, Config* p) {
+void malloc_run_state(RunState* s, Config* p, const float* rope_factors) {
     // Use explicit head_dim for Gemma3, computed for others
     int head_size = p->head_dim > 0 ? p->head_dim : p->dim / p->n_heads;
     int kv_dim = p->n_kv_heads * head_size;
@@ -397,7 +399,8 @@ void malloc_run_state(RunState* s, Config* p) {
     int rope_size = head_size / 2;
     s->rope_freqs = calloc(rope_size, sizeof(float));
     for (int i = 0; i < rope_size; i++) {
-        s->rope_freqs[i] = 1.0f / powf(p->rope_theta, (float)(i * 2) / (float)head_size);
+        s->rope_freqs[i] = 1.0f / powf(p->rope_theta, (float)(i * 2) / (float)head_size) / p->rope_scale;
+        if (rope_factors) s->rope_freqs[i] /= rope_factors[i];
     }
 
     // Pre-compute SWA RoPE frequencies (for Gemma3 sliding window attention layers)
@@ -630,6 +633,8 @@ static inline float fp16_to_fp32(uint16_t h) {
 static inline uint16_t fp32_to_fp16(float f) {
     uint32_t x;
     memcpy(&x, &f, sizeof(x));
+    // To the nearest, and to the even one in the middle
+    x += 0xfff + ((x >> 13) & 1);
     uint32_t sign = (x >> 16) & 0x8000;
     int exp = ((x >> 23) & 0xFF) - 127 + 15;
     uint32_t mant = (x >> 13) & 0x3FF;
@@ -4298,6 +4303,9 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
 
     // Final norm - small, dequantize
     w->rms_final_weight = load_tensor_float(gguf, "output_norm.weight", p->dim);
+    if (find_gguf_tensor(gguf, "rope_freqs.weight")) {
+        w->rope_factors = load_tensor_float(gguf, "rope_freqs.weight", head_size / 2);
+    }
 
     // Output projection (may be tied to embeddings)
     GGUFTensor* output_tensor = find_gguf_tensor(gguf, "output.weight");
@@ -4330,24 +4338,13 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
 // Fast math approximations (from JS engine)
 
 // Fast tanh using Padé [3,3] rational approximation
-// Accurate to ~1e-7 for |x| < 4, exact ±1 beyond
+// ±1 beyond 4.97 (where it gets to 1)
 static inline float fast_tanhf(float x) {
-    if (x < -4.0f) return -1.0f;
-    if (x > 4.0f) return 1.0f;
+    if (x < -4.97f) return -1.0f;
+    if (x > 4.97f) return 1.0f;
     float x2 = x * x;
     return (x * (135135.0f + x2 * (17325.0f + x2 * (378.0f + x2)))) /
            (135135.0f + x2 * (62370.0f + x2 * (3150.0f + 28.0f * x2)));
-}
-
-// Fast exp using Padé [3,3] approximation for sigmoid range
-static inline float fast_expf(float x) {
-    if (x > 10.0f) return 22026.47f;
-    if (x < -10.0f) return 0.0f;
-    float x2 = x * x;
-    float x3 = x2 * x;
-    float num = 120.0f + 60.0f * x + 12.0f * x2 + x3;
-    float den = 120.0f - 60.0f * x + 12.0f * x2 - x3;
-    return num / den;
 }
 
 // ----------------------------------------------------------------------------
@@ -4648,7 +4645,7 @@ void HOT_KERNEL transformer(int token, int pos, Config* p, RunState* s, Transfor
             // SwiGLU: silu(hb) * hb2 = silu(w1(x)) * w3(x)
             for (int i = 0; i < hidden_dim; i++) {
                 float val = s->hb[i];
-                val = val * (1.0f / (1.0f + fast_expf(-val)));
+                val = 0.5f * val * (1.0f + fast_tanhf(0.5f * val));
                 s->hb[i] = val * s->hb2[i];
             }
         }
@@ -4953,7 +4950,7 @@ void HOT_KERNEL transformer_prefill(int* tokens, int start_pos, int batch_size,
                 float* hb2 = bhb2 + b * hidden_dim;
                 for (int i = 0; i < hidden_dim; i++) {
                     float val = hb[i];
-                    val = val * (1.0f / (1.0f + fast_expf(-val)));
+                    val = 0.5f * val * (1.0f + fast_tanhf(0.5f * val));
                     hb[i] = val * hb2[i];
                 }
             }
@@ -5015,6 +5012,7 @@ typedef struct {
     int start_header_token;
     int end_header_token;
     int eot_token;
+    int end_tokens[2];  // other tokens that end a reply, or -1
     // Capacity of the prompt token buffer: tokens past it are counted, not
     // stored (the count tells main() that the prompt does not fit the context)
     int prompt_capacity;
@@ -5230,16 +5228,83 @@ static int write_utf8(char* out, int codepoint) {
     }
 }
 
-// Ranges of the letters in the Llama rule: \p{L} for the main scripts, the same
-// ranges as the JavaScript engine
+// Ranges of the letters and the digits in the Llama rule (\p{L} and \p{N}), the
+// same ones as the JavaScript engine
 static const uint16_t token_letters[][2] = {
     {0x0041, 0x005a}, {0x0061, 0x007a}, {0x00aa, 0x00aa}, {0x00b5, 0x00b5}, {0x00ba, 0x00ba},
-    {0x00c0, 0x00d6}, {0x00d8, 0x00f6}, {0x00f8, 0x02c1}, {0x0370, 0x0373}, {0x0376, 0x037d},
-    {0x0386, 0x0386}, {0x0388, 0x0481}, {0x048a, 0x0559}, {0x0560, 0x0588}, {0x05d0, 0x05ea},
-    {0x0620, 0x064a}, {0x0671, 0x06d3}, {0x0904, 0x0939}, {0x0e01, 0x0e30}, {0x10a0, 0x10fa},
-    {0x1100, 0x1248}, {0x1780, 0x17b3}, {0x1e00, 0x1fbc}, {0x3041, 0x3096}, {0x30a1, 0x30fa},
-    {0x3400, 0x4dbf}, {0x4e00, 0x9fff}, {0xac00, 0xd7a3},
+    {0x00c0, 0x00d6}, {0x00d8, 0x00f6}, {0x00f8, 0x02c1}, {0x02c6, 0x02d1}, {0x02e0, 0x02e4},
+    {0x02ec, 0x02ec}, {0x02ee, 0x02ee}, {0x0370, 0x0374}, {0x0376, 0x037d}, {0x037f, 0x037f},
+    {0x0386, 0x0386}, {0x0388, 0x03f5}, {0x03f7, 0x0481}, {0x048a, 0x0559}, {0x0560, 0x0588},
+    {0x05d0, 0x05f2}, {0x0620, 0x064a}, {0x066e, 0x066f}, {0x0671, 0x06d3}, {0x06d5, 0x06d5},
+    {0x06e5, 0x06e6}, {0x06ee, 0x06ef}, {0x06fa, 0x06fc}, {0x06ff, 0x06ff}, {0x0710, 0x0710},
+    {0x0712, 0x072f}, {0x074d, 0x07a5}, {0x07b1, 0x07b1}, {0x07ca, 0x07ea}, {0x07f4, 0x07f5},
+    {0x07fa, 0x07fa}, {0x0800, 0x0815}, {0x081a, 0x081a}, {0x0824, 0x0824}, {0x0828, 0x0828},
+    {0x0840, 0x0858}, {0x0860, 0x0887}, {0x0889, 0x088e}, {0x08a0, 0x08c9}, {0x0904, 0x0939},
+    {0x093d, 0x093d}, {0x0950, 0x0950}, {0x0958, 0x0961}, {0x0971, 0x0980}, {0x0985, 0x09b9},
+    {0x09bd, 0x09bd}, {0x09ce, 0x09ce}, {0x09dc, 0x09e1}, {0x09f0, 0x09f1}, {0x09fc, 0x09fc},
+    {0x0a05, 0x0a39}, {0x0a59, 0x0a5e}, {0x0a72, 0x0a74}, {0x0a85, 0x0ab9}, {0x0abd, 0x0abd},
+    {0x0ad0, 0x0ae1}, {0x0af9, 0x0af9}, {0x0b05, 0x0b39}, {0x0b3d, 0x0b3d}, {0x0b5c, 0x0b61},
+    {0x0b71, 0x0b71}, {0x0b83, 0x0bb9}, {0x0bd0, 0x0bd0}, {0x0c05, 0x0c39}, {0x0c3d, 0x0c3d},
+    {0x0c58, 0x0c61}, {0x0c80, 0x0c80}, {0x0c85, 0x0cb9}, {0x0cbd, 0x0cbd}, {0x0cdd, 0x0ce1},
+    {0x0cf1, 0x0cf2}, {0x0d04, 0x0d3a}, {0x0d3d, 0x0d3d}, {0x0d4e, 0x0d4e}, {0x0d54, 0x0d56},
+    {0x0d5f, 0x0d61}, {0x0d7a, 0x0d7f}, {0x0d85, 0x0dc6}, {0x0e01, 0x0e30}, {0x0e32, 0x0e33},
+    {0x0e40, 0x0e46}, {0x0e81, 0x0eb0}, {0x0eb2, 0x0eb3}, {0x0ebd, 0x0ec6}, {0x0edc, 0x0f00},
+    {0x0f40, 0x0f6c}, {0x0f88, 0x0f8c}, {0x1000, 0x102a}, {0x103f, 0x103f}, {0x1050, 0x1055},
+    {0x105a, 0x105d}, {0x1061, 0x1061}, {0x1065, 0x1066}, {0x106e, 0x1070}, {0x1075, 0x1081},
+    {0x108e, 0x108e}, {0x10a0, 0x10fa}, {0x10fc, 0x135a}, {0x1380, 0x138f}, {0x13a0, 0x13fd},
+    {0x1401, 0x166c}, {0x166f, 0x167f}, {0x1681, 0x169a}, {0x16a0, 0x16ea}, {0x16f1, 0x1711},
+    {0x171f, 0x1731}, {0x1740, 0x1751}, {0x1760, 0x1770}, {0x1780, 0x17b3}, {0x17d7, 0x17d7},
+    {0x17dc, 0x17dc}, {0x1820, 0x1884}, {0x1887, 0x18a8}, {0x18aa, 0x191e}, {0x1950, 0x19c9},
+    {0x1a00, 0x1a16}, {0x1a20, 0x1a54}, {0x1aa7, 0x1aa7}, {0x1b05, 0x1b33}, {0x1b45, 0x1b4c},
+    {0x1b83, 0x1ba0}, {0x1bae, 0x1baf}, {0x1bba, 0x1be5}, {0x1c00, 0x1c23}, {0x1c4d, 0x1c4f},
+    {0x1c5a, 0x1c7d}, {0x1c80, 0x1cbf}, {0x1ce9, 0x1cec}, {0x1cee, 0x1cf3}, {0x1cf5, 0x1cf6},
+    {0x1cfa, 0x1dbf}, {0x1e00, 0x1fbc}, {0x1fbe, 0x1fbe}, {0x1fc2, 0x1fcc}, {0x1fd0, 0x1fdb},
+    {0x1fe0, 0x1fec}, {0x1ff2, 0x1ffc}, {0x2071, 0x2071}, {0x207f, 0x207f}, {0x2090, 0x209c},
+    {0x2102, 0x2102}, {0x2107, 0x2107}, {0x210a, 0x2113}, {0x2115, 0x2115}, {0x2119, 0x211d},
+    {0x2124, 0x2124}, {0x2126, 0x2126}, {0x2128, 0x2128}, {0x212a, 0x212d}, {0x212f, 0x2139},
+    {0x213c, 0x213f}, {0x2145, 0x2149}, {0x214e, 0x214e}, {0x2183, 0x2184}, {0x2c00, 0x2ce4},
+    {0x2ceb, 0x2cee}, {0x2cf2, 0x2cf3}, {0x2d00, 0x2d6f}, {0x2d80, 0x2dde}, {0x2e2f, 0x2e2f},
+    {0x3005, 0x3006}, {0x3031, 0x3035}, {0x303b, 0x303c}, {0x3041, 0x3096}, {0x309d, 0x309f},
+    {0x30a1, 0x30fa}, {0x30fc, 0x318e}, {0x31a0, 0x31bf}, {0x31f0, 0x31ff}, {0x3400, 0x4dbf},
+    {0x4e00, 0xa48c}, {0xa4d0, 0xa4fd}, {0xa500, 0xa60c}, {0xa610, 0xa61f}, {0xa62a, 0xa66e},
+    {0xa67f, 0xa69d}, {0xa6a0, 0xa6e5}, {0xa717, 0xa71f}, {0xa722, 0xa788}, {0xa78b, 0xa801},
+    {0xa803, 0xa805}, {0xa807, 0xa80a}, {0xa80c, 0xa822}, {0xa840, 0xa873}, {0xa882, 0xa8b3},
+    {0xa8f2, 0xa8f7}, {0xa8fb, 0xa8fb}, {0xa8fd, 0xa8fe}, {0xa90a, 0xa925}, {0xa930, 0xa946},
+    {0xa960, 0xa97c}, {0xa984, 0xa9b2}, {0xa9cf, 0xa9cf}, {0xa9e0, 0xa9e4}, {0xa9e6, 0xa9ef},
+    {0xa9fa, 0xaa28}, {0xaa40, 0xaa42}, {0xaa44, 0xaa4b}, {0xaa60, 0xaa76}, {0xaa7a, 0xaa7a},
+    {0xaa7e, 0xaaaf}, {0xaab1, 0xaab1}, {0xaab5, 0xaab6}, {0xaab9, 0xaabd}, {0xaac0, 0xaac0},
+    {0xaac2, 0xaadd}, {0xaae0, 0xaaea}, {0xaaf2, 0xaaf4}, {0xab01, 0xab5a}, {0xab5c, 0xab69},
+    {0xab70, 0xabe2}, {0xac00, 0xd7fb}, {0xf900, 0xfb1d}, {0xfb1f, 0xfb28}, {0xfb2a, 0xfbb1},
+    {0xfbd3, 0xfd3d}, {0xfd50, 0xfdc7}, {0xfdf0, 0xfdfb}, {0xfe70, 0xfefc}, {0xff21, 0xff3a},
+    {0xff41, 0xff5a}, {0xff66, 0xffdc}
 };
+static const uint16_t token_digits[][2] = {
+    {0x0030, 0x0039}, {0x00b2, 0x00b3}, {0x00b9, 0x00b9}, {0x00bc, 0x00be}, {0x0660, 0x0669},
+    {0x06f0, 0x06f9}, {0x07c0, 0x07c9}, {0x0966, 0x096f}, {0x09e6, 0x09ef}, {0x09f4, 0x09f9},
+    {0x0a66, 0x0a6f}, {0x0ae6, 0x0aef}, {0x0b66, 0x0b6f}, {0x0b72, 0x0b77}, {0x0be6, 0x0bf2},
+    {0x0c66, 0x0c6f}, {0x0c78, 0x0c7e}, {0x0ce6, 0x0cef}, {0x0d58, 0x0d5e}, {0x0d66, 0x0d78},
+    {0x0de6, 0x0def}, {0x0e50, 0x0e59}, {0x0ed0, 0x0ed9}, {0x0f20, 0x0f33}, {0x1040, 0x1049},
+    {0x1090, 0x1099}, {0x1369, 0x137c}, {0x16ee, 0x16f0}, {0x17e0, 0x17f9}, {0x1810, 0x1819},
+    {0x1946, 0x194f}, {0x19d0, 0x19da}, {0x1a80, 0x1a99}, {0x1b50, 0x1b59}, {0x1bb0, 0x1bb9},
+    {0x1c40, 0x1c49}, {0x1c50, 0x1c59}, {0x2070, 0x2070}, {0x2074, 0x2079}, {0x2080, 0x2089},
+    {0x2150, 0x2182}, {0x2185, 0x2189}, {0x2460, 0x249b}, {0x24ea, 0x24ff}, {0x2776, 0x2793},
+    {0x2cfd, 0x2cfd}, {0x3007, 0x3007}, {0x3021, 0x3029}, {0x3038, 0x303a}, {0x3192, 0x3195},
+    {0x3220, 0x3229}, {0x3248, 0x324f}, {0x3251, 0x325f}, {0x3280, 0x3289}, {0x32b1, 0x32bf},
+    {0xa620, 0xa629}, {0xa6e6, 0xa6ef}, {0xa830, 0xa835}, {0xa8d0, 0xa8d9}, {0xa900, 0xa909},
+    {0xa9d0, 0xa9d9}, {0xa9f0, 0xa9f9}, {0xaa50, 0xaa59}, {0xabf0, 0xabf9}, {0xff10, 0xff19}
+};
+
+// Whether c is in one of the n ranges (in order)
+static int in_ranges(const uint16_t ranges[][2], int n, uint32_t c) {
+    int from = 0;
+    while (from < n) {
+        int middle = (from + n) / 2;
+        if (c > ranges[middle][1]) from = middle + 1;
+        else if (c < ranges[middle][0]) n = middle;
+        else return 1;
+    }
+    return 0;
+}
 
 enum { CHAR_END, CHAR_OTHER, CHAR_LETTER, CHAR_DIGIT, CHAR_SPACE };
 
@@ -5254,12 +5319,12 @@ static int char_kind(const unsigned char* s, int* len) {
     }
     *len = n;
     if (c == 0) return CHAR_END;
-    if ((c >= '0' && c <= '9') || c == 0xb2 || c == 0xb3 || c == 0xb9 || (c >= 0xbc && c <= 0xbe)) return CHAR_DIGIT;
+    if (in_ranges(token_digits, sizeof(token_digits) / sizeof(token_digits[0]), c)) return CHAR_DIGIT;
     if (c == ' ' || (c >= 9 && c <= 13) || c == 0xa0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
         c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000 || c == 0xfeff) return CHAR_SPACE;
-    for (size_t i = 0; i < sizeof(token_letters) / sizeof(token_letters[0]); i++) {
-        if (c >= token_letters[i][0] && c <= token_letters[i][1]) return CHAR_LETTER;
-    }
+    // The last ones are mathematical and Chinese letters
+    if (in_ranges(token_letters, sizeof(token_letters) / sizeof(token_letters[0]), c) ||
+        (c >= 0x1d400 && c <= 0x1d7ff) || (c >= 0x20000 && c <= 0x323ff)) return CHAR_LETTER;
     return CHAR_OTHER;
 }
 
@@ -5809,6 +5874,23 @@ void free_chat_history(ChatMessage* messages, int count) {
     free(messages);
 }
 
+// Text of the system message of Llama, or NULL without one. When the chat template of
+// the model has the date, it goes before the system prompt
+extern GGUFFile* gguf_file;
+static char* llama3_system_text(const char* sys_prompt) {
+    const char* chat_template = get_gguf_string(gguf_file, "tokenizer.chat_template");
+    char date[96] = "";
+    if (chat_template && strstr(chat_template, "Cutting Knowledge Date")) {
+        time_t now = time(NULL);
+        strftime(date, sizeof(date), "Cutting Knowledge Date: December 2023\nToday Date: %d %b %Y\n\n", localtime(&now));
+    }
+    if (!sys_prompt) sys_prompt = "";
+    if (!date[0] && !sys_prompt[0]) return NULL;
+    char* text = malloc(strlen(date) + strlen(sys_prompt) + 3);
+    sprintf(text, "\n\n%s%s", date, sys_prompt);
+    return text;
+}
+
 // Encode chat history with Llama3 instruct format
 void encode_llama3_chat_history(ChatMessage* messages, int msg_count, const char* sys_prompt, int* tokens, int* n_tokens) {
     *n_tokens = 0;
@@ -5824,13 +5906,11 @@ void encode_llama3_chat_history(ChatMessage* messages, int msg_count, const char
 
     push_token(tokens, n_tokens, bos_token);
 
-    if (sys_prompt && strlen(sys_prompt) > 0) {
+    char* sys_text = llama3_system_text(sys_prompt);
+    if (sys_text) {
         push_token(tokens, n_tokens, start_header);
         bpe_append("system", tokens, n_tokens);
         push_token(tokens, n_tokens, end_header);
-
-        char* sys_text = malloc(strlen(sys_prompt) + 4);
-        sprintf(sys_text, "\n\n%s", sys_prompt);
         bpe_append(sys_text, tokens, n_tokens);
         free(sys_text);
         push_token(tokens, n_tokens, eot_token);
@@ -5980,8 +6060,9 @@ void encode_llama3_chat(const char* prompt, const char* system_prompt, int* toke
     // <|begin_of_text|>
     push_token(tokens, n_tokens, bos_token);
 
-    // System prompt if provided
-    if (system_prompt && strlen(system_prompt) > 0) {
+    // System message, if there is one
+    char* sys_text = llama3_system_text(system_prompt);
+    if (sys_text) {
         // <|start_header_id|>
         push_token(tokens, n_tokens, start_header);
 
@@ -5991,9 +6072,6 @@ void encode_llama3_chat(const char* prompt, const char* system_prompt, int* toke
         // <|end_header_id|>
         push_token(tokens, n_tokens, end_header);
 
-        // "\n\n" + system_prompt (encode via BPE)
-        char* sys_text = malloc(strlen(system_prompt) + 4);
-        sprintf(sys_text, "\n\n%s", system_prompt);
         bpe_append(sys_text, tokens, n_tokens);
         free(sys_text);
 
@@ -6056,7 +6134,13 @@ GGUFFile* gguf_file = NULL;
 int use_chat_template = 1;  // Enable chat template by default
 
 // Buffer newlines - only output if followed by non-end token
-static int pending_newline = 0;
+static int pending_newlines = 0;
+
+// Tokens that end a reply: end of the turn, of the message or of the sequence
+static int is_end_token(int id) {
+    return id == tokenizer.eos_token || id == tokenizer.eot_token
+        || id == tokenizer.end_tokens[0] || id == tokenizer.end_tokens[1];
+}
 
 // Track generated tokens for repeat detection
 static int *generated_tokens = NULL;
@@ -6158,55 +6242,36 @@ void generate_token(void) {
                 }
             }
 
-            // Apply temperature and fused max+softmax over just k values
-            float inv_temp = 1.0f / temperature;
-            float max_v = top_k_val[0];
+            // Most probable first (insertion sort: k is small, ~40)
             for (int i = 1; i < k; i++) {
-                if (top_k_val[i] > max_v) max_v = top_k_val[i];
-            }
-            float max_vt = max_v * inv_temp;
-            float sum = 0.0f;
-            for (int i = 0; i < k; i++) {
-                float e = expf(top_k_val[i] * inv_temp - max_vt);
-                top_k_val[i] = e;
-                sum += e;
+                float key_val = top_k_val[i];
+                int key_idx = top_k_idx[i];
+                int j = i - 1;
+                while (j >= 0 && top_k_val[j] < key_val) {
+                    top_k_val[j + 1] = top_k_val[j];
+                    top_k_idx[j + 1] = top_k_idx[j];
+                    j--;
+                }
+                top_k_val[j + 1] = key_val;
+                top_k_idx[j + 1] = key_idx;
             }
 
-            // Apply top-P (nucleus) filtering: sort by probability descending,
-            // then keep only tokens whose cumulative probability reaches top_p
+            // Top-P: keep the first tokens that together reach it, before the temperature
+            float max_v = top_k_val[0];
+            float sum = 0.0f;
             int n = k;
             if (top_p < 1.0f) {
-                // Insertion sort by probability descending (k is small, ~40)
-                for (int i = 1; i < k; i++) {
-                    float key_val = top_k_val[i];
-                    int key_idx = top_k_idx[i];
-                    int j = i - 1;
-                    while (j >= 0 && top_k_val[j] < key_val) {
-                        top_k_val[j + 1] = top_k_val[j];
-                        top_k_idx[j + 1] = top_k_idx[j];
-                        j--;
-                    }
-                    top_k_val[j + 1] = key_val;
-                    top_k_idx[j + 1] = key_idx;
-                }
+                for (int i = 0; i < k; i++) sum += expf(top_k_val[i] - max_v);
+                float rest = top_p * sum;
+                n = 0;
+                while (n < k && (n == 0 || rest > 0.0f)) rest -= expf(top_k_val[n++] - max_v);
+            }
 
-                // Accumulate probabilities until we reach the top_p threshold
-                float cum_sum = 0.0f;
-                float threshold = top_p * sum;
-                n = k;
-                for (int i = 0; i < k; i++) {
-                    cum_sum += top_k_val[i];
-                    if (cum_sum >= threshold) {
-                        n = i + 1;
-                        break;
-                    }
-                }
-
-                // Recompute sum over the kept tokens
-                sum = 0.0f;
-                for (int i = 0; i < n; i++) {
-                    sum += top_k_val[i];
-                }
+            // Temperature, over the tokens that are left
+            sum = 0.0f;
+            for (int i = 0; i < n; i++) {
+                top_k_val[i] = expf((top_k_val[i] - max_v) / temperature);
+                sum += top_k_val[i];
             }
 
             // Sample from the filtered distribution
@@ -6233,17 +6298,16 @@ void generate_token(void) {
 
     // Only print generated tokens (not prompt tokens) during generation
     // Skip special tokens like <|eot_id|>
-    if (pos >= num_prompt_tokens - 1 && next != tokenizer.eot_token && next != tokenizer.eos_token) {
+    if (pos >= num_prompt_tokens - 1 && !is_end_token(next)) {
         // Decode tiktoken representation to normal text
         char* decoded = decode_tiktoken(generated_token(next));
         if (decoded) {
             // Buffer newlines - only output if followed by non-end token
             if (strcmp(decoded, "\n") == 0) {
-                pending_newline = 1;
+                pending_newlines++;
             } else {
-                if (pending_newline) {
+                for (; pending_newlines > 0; pending_newlines--) {
                     printf("\n");
-                    pending_newline = 0;
                 }
                 printf("%s", decoded);
                 fflush(stdout);
@@ -6367,7 +6431,8 @@ int main(int argc, char *argv[]) {
         } else if (strcmp(argv[i], "-top_p") == 0 && i + 1 < argc) {
             top_p = atof(argv[++i]);
         } else if (strcmp(argv[i], "-top_k") == 0 && i + 1 < argc) {
-            top_k = atoi(argv[++i]);
+            int k = atoi(argv[++i]);
+            if (k > 0) top_k = k;
         } else if (strcmp(argv[i], "-debug") == 0) {
             debug_mode = 1;
         }
@@ -6498,6 +6563,14 @@ int main(int argc, char *argv[]) {
     float default_rope_theta = config.is_gemma3 ? 1000000.0f : 500000.0f;
     config.rope_theta = get_gguf_float(gguf_file, key_rope, default_rope_theta);
 
+    // Linear scaling of the positions, unless its type is "none"
+    char key_rope_scale[64], key_rope_type[64];
+    snprintf(key_rope_scale, sizeof(key_rope_scale), "%s.rope.scaling.factor", key_prefix);
+    snprintf(key_rope_type, sizeof(key_rope_type), "%s.rope.scaling.type", key_prefix);
+    const char* rope_type = get_gguf_string(gguf_file, key_rope_type);
+    config.rope_scale = get_gguf_float(gguf_file, key_rope_scale, 1.0f);
+    if (config.rope_scale <= 0.0f || (rope_type && strcmp(rope_type, "none") == 0)) config.rope_scale = 1.0f;
+
     // Get head dimension (explicit for Gemma3, computed for others)
     config.head_dim = get_gguf_int(gguf_file, key_head_dim, config.dim / config.n_heads);
 
@@ -6552,7 +6625,7 @@ int main(int argc, char *argv[]) {
         max_tokens = config.seq_len;
     }
 
-    malloc_run_state(&state, &config);
+    malloc_run_state(&state, &config, weights.rope_factors);
 
     // Scratch block for the tokenizer tables, then the prefill buffers, then the logits
     run_scratch_size = vocab_hash_size(NULL);
@@ -6598,10 +6671,14 @@ int main(int argc, char *argv[]) {
         int end_turn = find_special_token("<end_of_turn>");
         if (end_turn < 0) end_turn = GEMMA3_END_TURN;
         tokenizer.eot_token = end_turn;
+        tokenizer.end_tokens[0] = find_special_token("<eos>");
+        tokenizer.end_tokens[1] = -1;
     } else {
         int eot = find_special_token("<|eot_id|>");
         if (eot < 0) eot = LLAMA3_EOT;
         tokenizer.eot_token = eot;
+        tokenizer.end_tokens[0] = find_special_token("<|end_of_text|>");
+        tokenizer.end_tokens[1] = find_special_token("<|eom_id|>");
     }
 
     prompt_tokens = (int*)malloc(config.seq_len * sizeof(int));
@@ -6723,12 +6800,7 @@ int main(int argc, char *argv[]) {
 
         // Only stop on EOS/EOT during generation (after prompt is consumed)
         if (pos >= num_prompt_tokens - 1) {
-            // Stop on EOS token
-            if (token == tokenizer.eos_token) {
-                break;
-            }
-            // Stop on EOT token
-            if (token == tokenizer.eot_token) {
+            if (is_end_token(token)) {
                 break;
             }
             // Stop if the model is stuck repeating text

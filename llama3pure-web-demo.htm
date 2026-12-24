@@ -286,8 +286,6 @@
           theme_dark: "Dark",
           context: "Context size",
           context_max: "Model maximum",
-          error_filesize:
-            "Error. Due to universal browser memory constraints regarding ArrayBuffer size limits, this Web engine can only read GGUF files up to 2 GB.",
           error_read: "Error. The file could not be read.",
           error_download: "Error. Something went wrong during the download process.",
           error_model:
@@ -324,8 +322,6 @@
           theme_dark: "Oscuro",
           context: "Tama\xF1o del contexto",
           context_max: "M\xE1ximo del modelo",
-          error_filesize:
-            "Error. Debido a las restricciones de memoria de los navegadores con el tama\xF1o de los ArrayBuffer, este motor Web no puede leer archivos GGUF que superen los 2 GB.",
           error_read: "Error. No se pudo leer el archivo.",
           error_download:
             "Error. Ha ocurrido un problema durante el proceso de descarga.",
@@ -647,20 +643,6 @@
 
         var isBuffer = data instanceof ArrayBuffer
         var isDownload = !isBuffer && typeof data.url === "string"
-        var dataSize = 0
-
-        if (isBuffer) {
-          dataSize = data.byteLength
-        } else if (isDownload) {
-          dataSize = data.size
-        } else {
-          dataSize = data[0].size
-        }
-
-        if (dataSize >= 2147483648) {
-          loadingMessage.innerText = t("error_filesize")
-          return
-        }
 
         initWorker()
 
@@ -1898,11 +1880,6 @@
             return
           }
 
-          if (total >= 2147483648) {
-            loadingMessage.innerText = t("error_filesize")
-            return
-          }
-
           initialize({ url: head.responseURL || url, size: total })
         })
 
@@ -1943,6 +1920,14 @@
         xhr.setRequestHeader("Range", "bytes=" + at + "-" + (at + length - 1))
 
         xhr.addEventListener("progress", function (event) {
+          // the server ignores the Range header, and browsers can't receive a file of
+          // 2 GB or more at once
+          if (xhr.status === 200 && total >= 2147483648) {
+            retries = 0
+            xhr.abort()
+            return
+          }
+
           showProgress(at + event.loaded, total)
         })
 

@@ -52,7 +52,7 @@ llama3pure.exe -model Llama3.gguf -chathistory chat.txt
 | -context_size  |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
 | -temperature   |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
 | -top_p         |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| -top_k         |    No    | Top-K sampling. Only the K most probable tokens are considered at each step.                            |               40               |
+| -top_k         |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
 | -debug         |    No    | Show detailed model loading and performance logs (including tok/s).                                     |            disabled            |
 
 Sample chat history in [tests.txt](https://github.com/lrusso/llama3pure/blob/main/tests.txt). A message with `"type": "system"` sets the system prompt, taking precedence over `-system_prompt`. The spaces and line breaks around the user and model messages are removed before they are sent to the model.
@@ -112,7 +112,7 @@ llama3pure({
 | contextSize  |   number    |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
 | temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
 | topP         |   number    |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| topK         |   number    |    No    | Top-K sampling. Only the K most probable tokens are considered at each step.                            |               40               |
+| topK         |   number    |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
 
 - Step 2: Generate a response
 
@@ -173,7 +173,7 @@ worker.postMessage({
 | contextSize  | number |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
 | temperature  | number |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
 | topP         | number |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| topK         | number |    No    | Top-K sampling. Only the K most probable tokens are considered at each step.                            |               40               |
+| topK         | number |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
 
 - Step 2: Generate a response
 
@@ -276,7 +276,7 @@ In both versions, the gear icon opens the settings: the theme (automatic, light 
 
 - In Web environments, the whole model runs in the GPU with WebGL 2, or with WebGL 1 when WebGL 2 isn't available. Without both of them, and in Node.js, everything runs in JavaScript. In Chrome, on an Apple M4 Pro, Gemma 3 1B takes about 13 ms per token with WebGL 2 and 15 ms with WebGL 1, instead of 260 ms in JavaScript. While it replies it uses about 170 MB more of RAM with WebGL 2 than in JavaScript, and about 260 MB more with WebGL 1; most of it is released a few seconds later.
 
-- Due to universal browser memory constraints regarding ArrayBuffer size limits, the Web engine can only read GGUF files up to 2 GB.
+- The Web engine reads the GGUF file in pieces, so files of more than 2 GB can be opened when the graphics card has enough memory for the model. Without WebGL, the whole file has to fit in one ArrayBuffer, whose size limit depends on the browser. A download of 2 GB or more also needs a server that accepts range requests.
 
 - There isn't a Python engine because a ported and pure version would be very slow. Using NumPy wouldn't make sense because it uses C under the hood, and for that, there is already a C engine.
 

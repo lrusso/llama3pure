@@ -287,6 +287,8 @@ function ensureFp16Table() {
 function fp32ToFp16(f) {
   convFloat[0] = f
   var bits = convInt[0]
+  // To the nearest, and to the even one in the middle
+  bits = bits + 0xfff + ((bits >> 13) & 1)
   var sign = (bits >> 16) & 0x8000
   var exp = ((bits >> 23) & 0xff) - 127 + 15
   var mant = (bits >> 13) & 0x3ff
@@ -727,13 +729,12 @@ function matmul(out, x, m) {
 // ----------------------------------------------------------------------------
 // Math functions
 
-// Fast tanh approximation using [3,3] Padé approximant
-// Accurate to ~1e-7 for |x| < 4, exact ±1 beyond
+// tanh by a Padé approximant, ±1 beyond 4.97 (where it gets to 1)
 function fastTanh(x) {
-  if (x < -4.0) {
+  if (x < -4.97) {
     return -1.0
   }
-  if (x > 4.0) {
+  if (x > 4.97) {
     return 1.0
   }
   var x2 = x * x
@@ -787,9 +788,11 @@ var USED_METADATA_KEYS = {
   "general.architecture": true,
   "general.alignment": true,
   "tokenizer.ggml.tokens": true,
-  "tokenizer.ggml.bos_token_id": true,
   "tokenizer.ggml.eos_token_id": true,
 }
+
+// True when the chat template of the model starts the system prompt with the date
+var hasDate = false
 
 // Bytes of a value of each GGUF type (0: string and array)
 var GGUF_SIZES = [1, 1, 2, 2, 4, 4, 4, 1, 0, 0, 8, 8, 8]
@@ -874,6 +877,12 @@ function parseGGUF(arrayBuffer) {
   for (i = 0; i < nKV; i = i + 1) {
     key = readString()
     valueType = readUint32()
+    if (key === "tokenizer.chat_template") {
+      // Only here: the value is lost when the file is parsed again
+      var start = offset
+      hasDate = readString().indexOf("Cutting Knowledge Date") >= 0
+      offset = start
+    }
     if (
       !USED_METADATA_KEYS[key] &&
       (key.indexOf("general.") === 0 || key.indexOf("tokenizer.") === 0)
@@ -907,20 +916,14 @@ function parseGGUF(arrayBuffer) {
   for (i = 0; i < nTensors; i = i + 1) {
     var name = readString()
     var nDims = readUint32()
-    var dims = []
+    var nElements = 1
     for (var d = 0; d < nDims; d = d + 1) {
-      dims.push(readUint64())
+      nElements = nElements * readUint64()
     }
     var type = readUint32()
     var tensorOffset = readUint64()
 
-    var nElements = 1
-    for (var d = 0; d < dims.length; d = d + 1) {
-      nElements = nElements * dims[d]
-    }
-
     tensors[name] = {
-      dims: dims,
       type: type,
       offset: tensorOffset,
       nElements: nElements,
@@ -1225,23 +1228,9 @@ function prepareModel(arrayBuffer, onGpu) {
 
   var arch = meta["general.architecture"] || "llama"
   var keyPrefix = arch
-
-  if (arch === "gemma3" || arch === "gemma2" || arch === "gemma") {
-    keyPrefix = "gemma3"
-    if (!meta["gemma3.embedding_length"]) {
-      if (meta["gemma2.embedding_length"]) {
-        keyPrefix = "gemma2"
-      } else if (meta["gemma.embedding_length"]) {
-        keyPrefix = "gemma"
-      }
-    }
-  }
-
   var isGemma = arch === "gemma3" || arch === "gemma2" || arch === "gemma"
 
-  postMessage({
-    type: "progress",
-  })
+  postMessage({ type: "progress" })
 
   // Limit context length to avoid massive KV cache allocations in browser
   var modelSeqLen = meta[keyPrefix + ".context_length"] || 2048
@@ -1266,6 +1255,8 @@ function prepareModel(arrayBuffer, onGpu) {
     // Sliding window attention parameters for Gemma3
     swaWindow: meta[keyPrefix + ".attention.sliding_window"] || 1 << 30,
     ropeThetaSwa: meta[keyPrefix + ".rope.freq_base_swa"] || 10000.0,
+    // Linear scaling of the positions, in the layers without a window (Gemma 3 4B)
+    ropeScale: meta[keyPrefix + ".rope.scaling.factor"] || 1,
     swaPattern: isGemma ? 6 : 1, // Gemma3: layers 0-4 are SWA, layer 5 is dense, etc.
   }
 
@@ -1294,14 +1285,12 @@ function prepareModel(arrayBuffer, onGpu) {
     vocabLengths: null,
     vocabSparseCum: null,
     vocabSize: vocabSize,
-    bosToken: meta["tokenizer.ggml.bos_token_id"] || 1,
     eosToken: meta["tokenizer.ggml.eos_token_id"] || 2,
-    eotToken: -1,
+    // Tokens that end a reply (ensureVocabTables)
+    endTokens: null,
     // Ids of the special tokens looked up so far (findSpecialToken)
     specialTokens: {},
   }
-
-  postMessage({ type: "progress", message: "Loading weights..." })
 
   weights = loadWeights(gguf, onGpu)
   state = createRunState(config, onGpu)
@@ -1329,6 +1318,7 @@ function loadSource(chatHistory) {
   closeSource()
   weights = null
   state = null
+  hasDate = false
   ggufData = null
   dataView = null
   ggufUint8 = new Uint8Array(0)
@@ -1406,7 +1396,6 @@ function endLoad() {
   if (source.file === null && !source.isRemote) {
     source = null
   }
-  postMessage({ type: "progress", message: "Model loaded!" })
   if (chatHistory !== null) {
     llama3pure({ type: "generate", chatHistory: chatHistory })
   } else {
@@ -1505,7 +1494,6 @@ function loadWeights(gguf, onGpu) {
   var kvDim = config.nKvHeads * config.headDim
   var qDim = config.nHeads * config.headDim
 
-  postMessage({ type: "progress", message: "Loading embeddings..." })
   w.tokenEmbedding = loadMatrix("token_embd.weight", config.vocabSize, dim)
   w.layers = []
 
@@ -1532,15 +1520,12 @@ function loadWeights(gguf, onGpu) {
   }
 
   for (var l = 0; l < config.nLayers; l = l + 1) {
-    postMessage({
-      type: "progress",
-      message: "Loading layer " + (l + 1) + "/" + config.nLayers + "...",
-    })
-
     w.layers.push(loadLayer(l))
   }
 
   w.rmsFinalWeight = loadNorm("output_norm.weight")
+  // Llama 3.1 and 3.2: what divides every RoPE frequency
+  w.ropeFactors = loadNorm("rope_freqs.weight")
 
   // Tied embeddings: the classifier is the embedding matrix itself
   w.wcls = tensors["output.weight"]
@@ -1550,12 +1535,14 @@ function loadWeights(gguf, onGpu) {
   return w
 }
 
-// RoPE frequencies of one head: 1 / theta^(2i / headSize)
-function ropeFrequencies(theta, headSize) {
+// RoPE frequencies of one head: 1 / theta^(2i / headSize), divided by the scale of
+// the model and by its factors (null when it has none)
+function ropeFrequencies(theta, headSize, scale, factors) {
   var ropeSize = headSize / 2
   var freqs = new Float32Array(ropeSize)
   for (var i = 0; i < ropeSize; i = i + 1) {
-    freqs[i] = 1.0 / Math.pow(theta, (i * 2) / headSize)
+    freqs[i] =
+      1.0 / Math.pow(theta, (i * 2) / headSize) / scale / (factors ? factors[i] : 1)
   }
   return freqs
 }
@@ -1570,10 +1557,16 @@ function createRunState(p, onGpu) {
 
   // RoPE frequencies (ropeSize floats); cos/sin filled per pass (fillRopeBuffers)
   var ropeSize = headSize / 2
-  var ropeFreqs = ropeFrequencies(p.ropeTheta, headSize)
+  // With onGpu the factors arrive with the weights (gpuUploadNorm)
+  var ropeFreqs = ropeFrequencies(
+    p.ropeTheta,
+    headSize,
+    p.ropeScale,
+    onGpu ? null : weights.ropeFactors
+  )
   var ropeSwaFreqs = ropeFreqs
   if (p.isGemma) {
-    ropeSwaFreqs = ropeFrequencies(p.ropeThetaSwa, headSize)
+    ropeSwaFreqs = ropeFrequencies(p.ropeThetaSwa, headSize, 1, null)
   }
 
   var maxCols = Math.max(p.dim, qDim, p.hiddenDim)
@@ -2369,57 +2362,41 @@ function sample(logits, temp) {
     }
   }
 
-  // Apply temperature and fused max+softmax over just k values
-  var invTemp = 1.0 / temp
-  var maxV = topKVal[0]
+  // Most probable first (insertion sort: k is small, ~40)
   for (var i = 1; i < k; i = i + 1) {
-    if (topKVal[i] > maxV) {
-      maxV = topKVal[i]
+    var keyVal = topKVal[i]
+    var keyIdx = topKIdx[i]
+    var j = i - 1
+    while (j >= 0 && topKVal[j] < keyVal) {
+      topKVal[j + 1] = topKVal[j]
+      topKIdx[j + 1] = topKIdx[j]
+      j = j - 1
     }
-  }
-  var maxVT = maxV * invTemp
-  var sum = 0.0
-  for (var i = 0; i < k; i = i + 1) {
-    var e = Math.exp(topKVal[i] * invTemp - maxVT)
-    topKVal[i] = e
-    sum = sum + e
+    topKVal[j + 1] = keyVal
+    topKIdx[j + 1] = keyIdx
   }
 
-  // Apply top-P (nucleus) filtering: sort by probability descending,
-  // then keep only tokens whose cumulative probability reaches topP
+  // Top-P: keep the first tokens that together reach it, before the temperature
+  var maxV = topKVal[0]
   var n = k
+  var sum = 0.0
   if (topP < 1.0) {
-    // Insertion sort by probability descending (k is small, ~40)
-    for (var i = 1; i < k; i = i + 1) {
-      var keyVal = topKVal[i]
-      var keyIdx = topKIdx[i]
-      var j = i - 1
-      while (j >= 0 && topKVal[j] < keyVal) {
-        topKVal[j + 1] = topKVal[j]
-        topKIdx[j + 1] = topKIdx[j]
-        j = j - 1
-      }
-      topKVal[j + 1] = keyVal
-      topKIdx[j + 1] = keyIdx
-    }
-
-    // Accumulate probabilities until we reach the topP threshold
-    var cumSum = 0.0
-    var threshold = topP * sum
-    n = k
     for (var i = 0; i < k; i = i + 1) {
-      cumSum = cumSum + topKVal[i]
-      if (cumSum >= threshold) {
-        n = i + 1
-        break
-      }
+      sum = sum + Math.exp(topKVal[i] - maxV)
     }
+    var rest = topP * sum
+    n = 0
+    while (n < k && (n === 0 || rest > 0)) {
+      rest = rest - Math.exp(topKVal[n] - maxV)
+      n = n + 1
+    }
+  }
 
-    // Recompute sum over the kept tokens
-    sum = 0.0
-    for (var i = 0; i < n; i = i + 1) {
-      sum = sum + topKVal[i]
-    }
+  // Temperature, over the tokens that are left
+  sum = 0.0
+  for (var i = 0; i < n; i = i + 1) {
+    topKVal[i] = Math.exp((topKVal[i] - maxV) / temp)
+    sum = sum + topKVal[i]
   }
 
   // Sample from the filtered distribution
@@ -2543,7 +2520,7 @@ function buildVocabHash() {
 }
 
 // First use of the vocabulary: per-token byte lengths, one offset checkpoint
-// every 256 tokens, the end-of-turn token
+// every 256 tokens, the tokens that end a reply
 function ensureVocabTables() {
   var t = tokenizer
   if (t.vocabLengths !== null) {
@@ -2575,11 +2552,12 @@ function ensureVocabTables() {
   }
   t.vocabLengths = lengths
   t.vocabSparseCum = sparseCum
-  var eot = findSpecialToken(config.isGemma ? "<end_of_turn>" : "<|eot_id|>")
-  if (eot < 0) {
-    eot = config.isGemma ? 107 : 128009
-  }
-  t.eotToken = eot
+  t.endTokens = [
+    t.eosToken,
+    findSpecialToken(config.isGemma ? "<end_of_turn>" : "<|eot_id|>"),
+    findSpecialToken(config.isGemma ? "<eos>" : "<|end_of_text|>"),
+    findSpecialToken("<|eom_id|>"),
+  ]
 }
 
 // Id of a special token given its text (linear scan, cached per text)
@@ -2690,30 +2668,87 @@ function tokenToBytes(token) {
 }
 
 // Text is split in words before the tokens are searched. Letters and digits of the
-// Llama rule: ES5 has no \p{L} and \p{N}, these are the ranges of the main scripts
-var TOKEN_LETTER =
-  "A-Za-z\\u00aa\\u00b5\\u00ba\\u00c0-\\u00d6\\u00d8-\\u00f6" +
-  "\\u00f8-\\u02c1\\u0370-\\u0373\\u0376-\\u037d\\u0386" +
-  "\\u0388-\\u0481\\u048a-\\u0559\\u0560-\\u0588\\u05d0-\\u05ea" +
-  "\\u0620-\\u064a\\u0671-\\u06d3\\u0904-\\u0939\\u0e01-\\u0e30" +
-  "\\u10a0-\\u10fa\\u1100-\\u1248\\u1780-\\u17b3\\u1e00-\\u1fbc" +
-  "\\u3041-\\u3096\\u30a1-\\u30fa\\u3400-\\u4dbf\\u4e00-\\u9fff" +
-  "\\uac00-\\ud7a3"
-var TOKEN_DIGIT = "0-9\\u00b2\\u00b3\\u00b9\\u00bc-\\u00be"
-var LLAMA_WORDS = new RegExp(
-  "'(?:[sStTmMdD]|[rR][eE]|[vV][eE]|[lL][lL])|(?:[\\ud800-\\udbff][\\udc00-\\udfff]|[^\\r\\n" +
-    TOKEN_LETTER +
-    TOKEN_DIGIT +
-    "])?[" +
-    TOKEN_LETTER +
-    "]+|[" +
-    TOKEN_DIGIT +
-    "]{1,3}| ?[^\\s" +
-    TOKEN_LETTER +
-    TOKEN_DIGIT +
-    "]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+",
-  "g"
-)
+// Llama rule: ES5 has no \p{L} and \p{N}. In base 36, how far every range starts from
+// the end of the previous one, and how long it is
+var TOKEN_LETTERS =
+  "1t p 7 p 1c 0 b 0 5 0 6 m 2 u 2 cp 5 b f 4 8 0 2 0 3m 4 2 7 2 0 7 0 2 31 2 3u " +
+  "9 5r 7 14 20 y 1a 16 10 1 2 2q 2 0 g 1 8 1 b 2 3 0 h 0 2 t u 2g c 0 p w a 1 5 " +
+  "0 6 l 5 0 a 0 4 0 o o 8 13 2 5 i 15 1n 1h 4 0 j 0 8 9 g f 5 1g 4 0 h 0 e 5 f 1" +
+  " b 0 9 1g w 5 k 2 h 1g 4 0 j h o 0 c 1g 4 0 v 5 g 0 i 1i n 0 1h 1g 4 0 r 9 v 0" +
+  " 5 1g 4 0 w 4 g 1 i 1i 3 0 h 0 6 2 9 2 p 5 6 1t 1n 1b 2 1 d 6 1n 1b 2 1 a 9 m " +
+  "10 1s 18 s 4 38 16 l 0 h 5 5 3 4 0 4 1 8 2 5 c d 0 i 2i 2 gu 12 f h 2l 4 h7 3 " +
+  "g 2 p 6 22 7 w e i f h f g g 1f 10 0 5 0 1w 2s 3 x 2 38 1e 3d 1j m a 1g 2b 0 2" +
+  "m 1a i 7 1j t e 1 b 17 r z 16 2 b z 3 1r 16 3 2 5 2 1 4 5h 1t cc 2 0 4 a 4 b 5" +
+  " c 6 a 39 0 e 0 h c 2u 0 5 0 3 9 2 0 4 4 7 0 2 0 2 0 2 3 2 a 3 3 6 4 5 0 1h 1 " +
+  "22k 6c 7 3 4 1 d 33 h 2m 29 0 d2 1 17 4 6 1 5 2d 7 2 2 2h 2 42 i v 1d f e9 533" +
+  " 1t h3g 1w 19 3 7g 4 f b 1w h u 3 1x 1e 8 3 2u 3 3a 2 2 2 3 2 m u 1f f 1d 1r 5" +
+  " 4 0 2 1 c r b m q s 8 1a t 0 h 4 2 9 b 1a o 2 2 7 l m 4 0 4 1d 2 0 4 1 3 4 3 " +
+  "0 2 r 3 a 8 2 d 2h 2 d 7 36 u 8or 6it f1 2 9 2 3r y a2 j 3b 15 b 39 3w 11 p 7 " +
+  "p c 3a"
+var TOKEN_DIGITS =
+  "1c 9 3d 1 6 0 3 2 142 9 3r 9 5j 9 bh 9 3b 9 5 5 31 9 3b 9 3b 9 3 5 33 c 38 9 9" +
+  " 6 2w 9 2x 6 8 i 32 9 2p 9 3b 9 1z j 7h 9 1z 9 k0 j oi 2 6o p n 9 8d 9 3l a 4m" +
+  " p 53 9 2f 9 3r 9 7 9 t3 0 4 5 7 9 5j 1e 3 4 k7 1n 27 l hj t 12i 0 lm 0 q 8 f " +
+  "2 9k 3 3v 9 v 7 2 e x 9 14 e msh 9 59 9 8x 5 4b 9 13 9 5j 9 n 9 2f 9 bb 9 gev " +
+  "9"
+var LLAMA_WORDS =
+  /'(?:[sdmt]|re|ve|ll)|(?:[\ud800-\udbff][\udc00-\udfff]|[^\r\na-z0-9])?[a-z]+|[0-9]{1,3}| ?[^\sa-z0-9]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+/gi
+
+// Start and end of every range, one after the other
+function tokenRanges(text) {
+  var numbers = text.split(" ")
+  var code = 0
+  for (var i = 0; i < numbers.length; i = i + 1) {
+    code = code + parseInt(numbers[i], 36)
+    numbers[i] = code
+  }
+  return numbers
+}
+
+function inRanges(ranges, code) {
+  var from = 0
+  var to = ranges.length >> 1
+  while (from < to) {
+    var middle = (from + to) >> 1
+    if (code > ranges[middle * 2 + 1]) {
+      from = middle + 1
+    } else if (code < ranges[middle * 2]) {
+      to = middle
+    } else {
+      return true
+    }
+  }
+  return false
+}
+
+// The text with an "a" as every letter and a "0" as every digit that is not ASCII, so
+// LLAMA_WORDS only has to know the ones of ASCII
+function plainLetters(text) {
+  if (!/[^\x00-\x7f]/.test(text)) {
+    return text
+  }
+  var letters = tokenRanges(TOKEN_LETTERS)
+  var digits = tokenRanges(TOKEN_DIGITS)
+  var plain = ""
+  for (var i = 0; i < text.length; i = i + 1) {
+    var code = text.charCodeAt(i)
+    if (code < 128) {
+      plain = plain + text.charAt(i)
+    } else if (inRanges(letters, code)) {
+      plain = plain + "a"
+    } else if (inRanges(digits, code)) {
+      plain = plain + "0"
+    } else if (code === 0xd835 || (code >= 0xd840 && code <= 0xd888)) {
+      // Mathematical and Chinese letters that take two characters
+      plain = plain + "aa"
+      i = i + 1
+    } else {
+      plain = plain + text.charAt(i)
+    }
+  }
+  return plain
+}
+
 // Gemma: runs of newlines, tabs or spaces and these tags are tokens by themselves
 var GEMMA_WHOLE =
   "\\n{1,31}|\\t{1,31}| {2,31}|<\\/?(?:table|caption|thead|tbody|tfoot|tr|th|td|" +
@@ -2803,10 +2838,11 @@ function bpeEncode(text, tokens) {
   buildVocabHash()
   var isGemma = config.isGemma
   var regExp = isGemma ? GEMMA_WORDS : LLAMA_WORDS
+  var plain = isGemma ? text : plainLetters(text)
   regExp.lastIndex = 0
-  var match = regExp.exec(text)
+  var match = regExp.exec(plain)
   while (match !== null) {
-    var word = match[0]
+    var word = text.substr(match.index, match[0].length)
     // Single spaces are \u2581 in the Gemma vocabulary
     var bytes = encodeStringToUTF8(
       !isGemma
@@ -2821,7 +2857,7 @@ function bpeEncode(text, tokens) {
     } else {
       encodeWord(bytes, tokens)
     }
-    match = regExp.exec(text)
+    match = regExp.exec(plain)
   }
 }
 
@@ -2831,32 +2867,26 @@ function bpeEncode(text, tokens) {
 function encodeLlama3Chat(chatHistory, sysPrompt) {
   var tokens = []
 
-  // Find special tokens
-  var bosToken = findSpecialToken("<|begin_of_text|>")
-  if (bosToken < 0) {
-    bosToken = 128000
-  }
-
+  tokens.push(findSpecialToken("<|begin_of_text|>"))
   var startHeader = findSpecialToken("<|start_header_id|>")
-  if (startHeader < 0) {
-    startHeader = 128006
-  }
-
   var endHeader = findSpecialToken("<|end_header_id|>")
-  if (endHeader < 0) {
-    endHeader = 128007
-  }
-
   var eotToken = findSpecialToken("<|eot_id|>")
-  if (eotToken < 0) {
-    eotToken = 128009
-  }
-
-  // <|begin_of_text|>
-  tokens.push(bosToken)
 
   // System prompt if provided (only the Llama template trims it)
   sysPrompt = sysPrompt ? sysPrompt.trim() : ""
+  if (hasDate) {
+    var date = new Date()
+    var month = date.getMonth() * 3
+    sysPrompt =
+      "Cutting Knowledge Date: December 2023\nToday Date: " +
+      ("0" + date.getDate()).slice(-2) +
+      " " +
+      "JanFebMarAprMayJunJulAugSepOctNovDec".substring(month, month + 3) +
+      " " +
+      date.getFullYear() +
+      "\n\n" +
+      sysPrompt
+  }
   if (sysPrompt.length > 0) {
     tokens.push(startHeader)
     bpeEncode("system", tokens)
@@ -2866,7 +2896,6 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
     tokens.push(eotToken)
   }
 
-  // Chat history messages
   for (var m = 0; m < chatHistory.length; m = m + 1) {
     var role = chatHistory[m].type
     var content = getMessageContent(chatHistory[m])
@@ -2882,7 +2911,6 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
     tokens.push(eotToken)
   }
 
-  // Assistant header for generation
   tokens.push(startHeader)
   bpeEncode("assistant", tokens)
   tokens.push(endHeader)
@@ -2906,29 +2934,10 @@ function getMessageContent(message) {
 function encodeGemma3Chat(chatHistory, sysPrompt) {
   var tokens = []
 
-  // Find special tokens
-  var bosToken = findSpecialToken("<bos>")
-  if (bosToken < 0) {
-    // Default Gemma3 BOS
-    bosToken = 2
-  }
-
+  tokens.push(findSpecialToken("<bos>"))
   var startTurn = findSpecialToken("<start_of_turn>")
-  if (startTurn < 0) {
-    // Default Gemma3 start_of_turn
-    startTurn = 106
-  }
-
   var endTurn = findSpecialToken("<end_of_turn>")
-  if (endTurn < 0) {
-    // Default Gemma3 end_of_turn
-    endTurn = 107
-  }
 
-  // <bos>
-  tokens.push(bosToken)
-
-  // Chat history messages
   var systemUsed = false
   for (var m = 0; m < chatHistory.length; m = m + 1) {
     var role = chatHistory[m].type
@@ -2950,7 +2959,6 @@ function encodeGemma3Chat(chatHistory, sysPrompt) {
     bpeEncode("\n", tokens)
   }
 
-  // Model header for generation
   tokens.push(startTurn)
 
   bpeEncode("model\n", tokens)
@@ -3382,7 +3390,7 @@ var GPU_UNPACK = "vec4 q8(uint v){return vec4(ivec4(v<<24,v<<16,v<<8,v)>>24);}\n
 
 // The same approximation of tanh() as fastTanh()
 var GPU_TANH =
-  "vec4 ftanh(vec4 v){vec4 x=clamp(v,-4.,4.);vec4 y=x*x;" +
+  "vec4 ftanh(vec4 v){vec4 x=clamp(v,-4.97,4.97);vec4 y=x*x;" +
   "vec4 r=(x*(135135.+y*(17325.+y*(378.+y))))/(135135.+y*(62370.+y*(3150.+28.*y)));" +
   "return mix(r,sign(v),greaterThan(abs(v),vec4(4.)));}\n"
 
@@ -3794,7 +3802,7 @@ var GPU_FRAGMENT1 =
   "vec4 mask(float c){return vec4(equal(vec4(0.,1.,2.,3.),vec4(c)));}\n"
 
 var GPU_TANH1 =
-  "vec4 ftanh(vec4 v){vec4 x=clamp(v,-4.,4.);vec4 y=x*x;" +
+  "vec4 ftanh(vec4 v){vec4 x=clamp(v,-4.97,4.97);vec4 y=x*x;" +
   "vec4 r=(x*(135135.+y*(17325.+y*(378.+y))))/(135135.+y*(62370.+y*(3150.+28.*y)));" +
   "return mix(r,sign(v),step(4.,abs(v)));}\n"
 
@@ -4260,6 +4268,8 @@ function gpuPlanUpload() {
     })
   }
   gpuPlanNorm(jobs, w.rmsFinalWeight, gpu.norms, w.layers.length * 4)
+  // Not for a texture: the RoPE table is made in JavaScript
+  gpuPlanNorm(jobs, w.ropeFactors, null, 0)
   jobs.sort(gpuCompareJobs)
   gpu.jobs = jobs
   gpu.job = 0
@@ -4377,6 +4387,15 @@ function gpuUploadNorm(job) {
     return false
   }
   var values = gpuReadWords(Float32Array, job.at, job.length * 4)
+  if (job.texture === null) {
+    state.ropeFreqs = ropeFrequencies(
+      config.ropeTheta,
+      state.headSize,
+      config.ropeScale,
+      values
+    )
+    return true
+  }
   gl.activeTexture(gl.TEXTURE0)
   gl.bindTexture(gl.TEXTURE_2D, job.texture)
   gl.texSubImage2D(
@@ -4884,7 +4903,7 @@ function generate(chatHistory) {
   var pos = 0
   var output = ""
   var numPromptTokens = promptTokens.length
-  var pendingNewline = false
+  var pendingNewlines = ""
 
   // Token stream for repeat detection (avoids string search on growing output)
   var generatedTokens = []
@@ -4961,7 +4980,7 @@ function generate(chatHistory) {
     token = sample(state.logits, temperature)
 
     // End of the sequence or of the turn
-    if (token === tokenizer.eosToken || token === tokenizer.eotToken) {
+    if (tokenizer.endTokens.indexOf(token) >= 0) {
       break
     }
 
@@ -4972,41 +4991,24 @@ function generate(chatHistory) {
 
     // Buffer newlines - only output if followed by non-end token
     if (decoded === "\n") {
-      pendingNewline = true
+      pendingNewlines = pendingNewlines + decoded
     } else {
-      if (pendingNewline) {
-        output = output + "\n"
-        postMessage({ type: "token", token: "\n" })
-        pendingNewline = false
-      }
       if (decoded.length > 0) {
+        decoded = pendingNewlines + decoded
+        pendingNewlines = ""
         output = output + decoded
         postMessage({ type: "token", token: decoded })
       }
 
-      // Stop if the model is stuck repeating tokens (check every 10 steps)
-      var gtLen = generatedTokens.length
-      if (gtLen > 20 && pos % 10 === 0) {
-        // Check if the last 10 tokens repeat as a pattern in history
-        var patLen = 10
-        var repeats = 0
-        var matched = true
-        for (var r = 1; r <= 10 && matched; r = r + 1) {
-          var off = gtLen - patLen - r * patLen
-          if (off < 0) {
-            break
-          }
-          for (var p = 0; p < patLen; p = p + 1) {
-            if (generatedTokens[gtLen - patLen + p] !== generatedTokens[off + p]) {
-              matched = false
-              break
-            }
-          }
-          if (matched) {
-            repeats = repeats + 1
-          }
+      // Stop if the model is stuck: the last 10 tokens, 7 times in a row (check
+      // every 10 steps)
+      var last = generatedTokens.length - 1
+      if (last >= 69 && pos % 10 === 0) {
+        var r = 0
+        while (r < 60 && generatedTokens[last - r] === generatedTokens[last - r - 10]) {
+          r = r + 1
         }
-        if (repeats > 5) {
+        if (r === 60) {
           break
         }
       }
@@ -5071,7 +5073,7 @@ function llama3pure(data) {
         if (data.topP !== undefined) {
           topP = data.topP
         }
-        if (data.topK !== undefined) {
+        if (data.topK > 0) {
           topK = data.topK
         }
         if (typeof data.cbRender === "function") {
