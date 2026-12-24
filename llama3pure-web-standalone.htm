@@ -1871,6 +1871,15 @@
         head.send()
       }
 
+      // a transferred buffer leaves the memory right away, without waiting for the
+      // garbage collector
+      function freeBuffer(buffer) {
+        var channel = new MessageChannel()
+        channel.port2.close()
+        channel.port1.postMessage(null, [buffer])
+        channel.port1.close()
+      }
+
       function downloadFileChunks(url, total, showProgress, showError) {
         var buffer = null
 
@@ -1915,6 +1924,7 @@
             }
 
             bytes.set(new Uint8Array(chunk), loaded)
+            freeBuffer(chunk)
             loaded = end + 1
 
             if (loaded < total) {
