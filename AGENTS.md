@@ -12,7 +12,7 @@ llama3pure runs Llama 3 and Gemma 3 language models from GGUF files with no exte
 | Node.js     | `llama3pure-js-engine.js` | Imported as a module and called as a function     |
 | Web         | `llama3pure-js-engine.js` | The same file, started as a Web Worker by a page  |
 
-The JavaScript engine is one file used both by Node.js and by the browser. The C engine is a separate implementation of the same pipeline.
+The JavaScript engine is one file used both by Node.js and by the browser, and it only runs Q8_0 models. In the browser the whole model runs in the GPU with WebGL when it can. The C engine is a separate implementation of the same pipeline.
 
 ## Files
 
@@ -29,14 +29,14 @@ The JavaScript engine is one file used both by Node.js and by the browser. The C
 | `index.html`                    | Landing page of the project site                                   |
 | `README.md`                     | User documentation: arguments, parameters, messages, tested models |
 
-GGUF model files are not part of the repository. `tests.js` lists the file names it looks for in the repository folder and skips the ones that are missing.
+GGUF model files are not part of the repository. `tests.js` lists the file names it looks for in the repository folder and skips the ones that are missing. The JavaScript engine is only tested with the Q8_0 ones.
 
 ## The inference pipeline (both engines)
 
 Both engines do the same steps in the same order:
 
 1. **Parse the GGUF file**: header, metadata (architecture, dimensions, tokenizer vocabulary) and the tensor table.
-2. **Load the weights**: the large matrices stay quantized, exactly as they are in the file, and are read in place. Only small tensors (normalization weights) are turned into floats. Nothing is dequantized ahead of time, because that would multiply the memory used.
+2. **Load the weights**: the large matrices stay quantized, exactly as they are in the file, and are read in place (with WebGL they are copied to textures, still quantized). Only small tensors (normalization weights) are turned into floats. Nothing is dequantized ahead of time, because that would multiply the memory used.
 3. **Encode the chat**: the chat history is turned into tokens with the model's chat template. Llama uses header tokens and a tiktoken-style vocabulary; Gemma uses turn tokens and a SentencePiece-style vocabulary, with the system prompt merged into the first user message. The spaces and line breaks around every message are removed, as the templates do; the system prompt is trimmed only with Llama, because the Gemma template leaves it as it is. The text is split into words, and in every word the pair of neighbours whose token has the lowest id is joined until no pair is a token (the ids are in the order of the merges in both vocabularies). Taking the longest token instead gives other tokens than the ones the model was trained with, and misspelled replies.
 4. **Prefill**: the prompt tokens go through the transformer in batches of up to 32 tokens (`PREFILL_BATCH_SIZE`). Each weight row is dequantized once into a small reusable buffer and applied to several tokens.
 5. **Generate**: one token at a time. Each step runs the transformer for a single token with kernels that read the quantized weights directly, computes the logits over the vocabulary and samples the next token (temperature, top-k, top-p).
@@ -44,37 +44,49 @@ Both engines do the same steps in the same order:
 
 Common details:
 
-- **Supported weight formats**: F32, F16, BF16, Q8_0, the block-32 formats (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) and the K-quants (Q2_K to Q6_K). Each format has its own dequantizer and its own matrix kernels.
-- **KV cache**: the keys and values of attention are stored quantized to Q8_0, and the cache grows as the conversation gets longer instead of being reserved for the whole context. The JavaScript engine makes room for the whole prompt at once before the prefill, so no old copies are left behind while it reads.
+- **Supported weight formats**: the JavaScript engine only runs models with Q8_0 matrices and F32 normalization weights, and gives an error with anything else. The C engine supports F32, F16, BF16, Q8_0, the block-32 formats (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) and the K-quants (Q2_K to Q6_K). Each format has its own dequantizer and its own matrix kernels.
+- **KV cache**: the keys and values of attention are stored quantized to Q8_0, and the cache grows as the conversation gets longer instead of being reserved for the whole context. The JavaScript engine makes room for the whole prompt at once before the prefill, so no old copies are left behind while it reads. In JavaScript mode the cache is made of chunks of 256 positions that are never copied, and the ones that left the sliding window of Gemma are dropped (`trimKv`). With WebGL it is in two textures of half floats.
 - **Gemma specifics**: sliding-window attention on the local layers, extra normalization steps, GELU activation and soft-capping of the final logits. Llama uses SiLU.
 - **Tokens to text**: a character can be cut in several tokens, so the text of the tokens is joined as bytes and read as UTF-8. The Gemma vocabulary has a token for every single byte (`<0x00>` to `<0xFF>`), used for the characters that have no token of their own. Gemma also has a token for two spaces in a row and often picks it after a period: it is part of the reply of the model, not an error of the engine.
 - **Context limit**: when the prompt does not fit in the context (or in the token limit), nothing is computed. The JavaScript engine reports it with a `complete` message whose `output` is `null`; the C engine prints a "Context length exceeded" line.
 
 ## JavaScript engine (`llama3pure-js-engine.js`)
 
-One file, no imports, written in ES5. It is organized in sections, in this order: constants, UTF-8 decoding, state, DataView helpers, FP16/BF16 conversion, Q8_0 KV cache, dequantizers, matrix kernels (prefill and single-token, per format), math functions, GGUF parsing, model loading, transformer forward pass, sampling, tokenizer, generation and the message handler.
+One file, no imports, written in ES5. It is organized in sections, in this order: constants, UTF-8 decoding, state, DataView helpers, FP16 conversion, Q8_0 KV cache, matrix kernels (prefill and single-token), math functions, GGUF parsing, model loading, transformer forward pass, sampling, tokenizer, WebGL inference (context and passes, shaders of WebGL 2, shaders of WebGL 1, copy of the model to textures, forward pass), generation and the message handler.
 
 **Entry point.** The function `llama3pure(data)` receives a message object:
 
-- `{ type: "load", model: ArrayBuffer, ... }` parses the file and prepares the model. Optional fields: `cbRender`, `systemPrompt`, `maxTokens`, `contextSize`, `temperature`, `topP`, `topK`.
+- `{ type: "load", model: ArrayBuffer, ... }` parses the file and prepares the model. In a Worker, instead of `model`, it can have `file` (a `File`, read in pieces with `FileReaderSync`) or `isRemote: true` with `size` (a download, see below). Optional fields: `cbRender`, `systemPrompt`, `maxTokens`, `contextSize`, `temperature`, `topP`, `topK`.
+- `{ type: "piece", buffer: ArrayBuffer }` is the answer of the page to a `read` message; `buffer` is `null` when the download failed.
 - `{ type: "generate", chatHistory: [...] }` encodes the chat and produces a reply.
 
 The same function serves both environments:
 
 - In **Node.js** the file is imported (`module.exports`) and called directly. Tokens arrive through the `cbRender` callback.
-- In a **Web Worker** the file sets `self.onmessage` and answers with `postMessage`: `progress`, `loaded`, `token` and `complete`.
+- In a **Web Worker** the file sets `self.onmessage` and answers with `postMessage`: `progress`, `read` (`at` and `length` of the piece of a download that it needs), `loaded`, `error` (`read` or `model`: the load failed), `token` and `complete`.
 
 The engine has no user-facing text. Error situations are reported as data (for example `output: null` with `promptTokens` and `tokenLimit`), and the client decides what to show.
 
-**Memory.** The model `ArrayBuffer` given by the caller is the only large block. The engine reads the weights through typed-array views over it. Everything else is small and allocated on first use: the vocabulary tables, the prefill buffers (released when the prefill ends), the logits and the generation scratch (released when the reply ends), and the KV cache (grown on demand).
+**Memory.** In JavaScript mode the model `ArrayBuffer` is the only large block: the weights are read through typed-array views over it. With WebGL the file is never whole in RAM: it is read forward only, in pieces of 8 MB (a file) or 16 MB (a download), every piece goes to the textures, and only the header of the file stays. Everything else is small and allocated on first use: the vocabulary tables, the prefill buffers (released when the prefill ends), the logits and the generation scratch, and the KV cache (grown on demand). The scratch is written over the metadata of the file that the engine does not use (`idleOffset`, `idleBytes`), so the engine writes in the buffer it receives; `parseGGUF` leaves it so that it can be parsed again.
 
-**Kernels.** Almost all the time of a run is spent in the matrix kernels, so they are written for the JIT compilers of the browsers:
+**Load.** `loadSource` runs the load in steps: the header, the textures and, when WebGL can't be used, the whole file for the JavaScript mode. A step stops when it needs bytes that are not in memory (`sourceHas`) and goes on when they arrive (`continueLoad`). The page does the downloads because the Worker of a `data:` URL has no origin and the servers refuse its requests. Do not use synchronous requests: Chrome keeps the bytes of all of them in RAM.
 
-- Prefill: a row dequantizer per format fills a small Float64 buffer, and a tile kernel multiplies 4 rows by 3 tokens per pass.
-- Single token: fused kernels per format read the quantized weights as 32-bit words and process several rows per pass.
-- Prefill of Q8_0 models with WebGL: `matmulQ8_0Gpu` computes the matmuls of a batch in the GPU, only in a Web Worker, for batches of 8 tokens or more and in models without K-quant or float matrices. The weights are not kept in the GPU: they are copied in chunks through one texture of about 8 MB, because a whole copy would double the memory of the model. The matrices that share their input (`wq`, `wk` and `wv`, and `w1` and `w3`) go in the same call, to upload the input once and make fewer trips to the GPU. The rows that are wider than a strip of the texture are folded in 2 or 4 lines and their parts are added in JavaScript. `createGpu` prepares WebGL on first use (WebGL 2, or WebGL 1 when it is not available, both with the same shader) and `freeGpu` releases it when the prefill ends. When neither of them is available, the JavaScript kernels above are used. The attention and the single-token matmuls always run in JavaScript: copying the weights for one token costs more than it saves. `node tests.js perf` runs in Node.js, so it does not measure this path: test it in a browser, with WebGL 2 and also with WebGL 1 (its rules for the textures are stricter). In Chrome it uses about 250 MB more of RAM while the prompt is read: most of it is what macOS and Chrome take for any drawing, not the textures of the engine, and it is released a few seconds after the prefill.
+**Kernels of the JavaScript mode.** Almost all the time of a run is spent in the matrix kernels, so they are written for the JIT compilers of the browsers:
 
-**Between calls.** The KV cache is kept after a reply. On the next `generate`, the positions whose tokens match the start of the new prompt are reused, so a chat does not recompute its whole history every turn. With Q8_0 layer matrices only the positions written by the prefill are reused.
+- Prefill (`matmulBatch`): every row is dequantized into a small Float64 buffer, and a tile kernel multiplies 4 rows by 3 tokens per pass.
+- Single token (`matmul`): a fused kernel reads the quantized weights as 32-bit words and processes several rows per pass.
+
+**WebGL.** In a Web Worker, `gpuStep` tries WebGL 2 and then WebGL 1 (`gpuContext` checks that it can draw floats and that the model fits in its textures). If both fail, `gpu` stays `null` and everything runs in JavaScript. With WebGL the whole forward pass (`gpuForward`: embedding, attention, KV cache, FFN and logits) runs in fragment shaders, and only the tokenizer and the sampling run in JavaScript. What to know before changing it:
+
+- The weights are in integer textures in WebGL 2 and in RGBA bytes (plus 128) in WebGL 1, with the scales of the blocks in a half-float texture. The vectors are float textures, 4 values per texel. WebGL 1 has no instances, no several outputs and no integer operators, so it has its own shaders (`gpuCreatePrograms1`): a change in a shader goes into both.
+- `gl.finish()` does not wait in Chrome: only `readPixels` does (`gpuWait`). The upload waits every 2 MB, because with more bytes on the way the browser grows its transfer buffers and never shrinks them. The batches of the prefill wait every 4 layers (`GPU_BATCH_LAYERS`), because a long queue freezes the page and the videos.
+- The vocabulary matrix is cut in textures of up to 32 MB. `gpuSettle` reads a texel of every new WebGL 1 texture, because Chrome keeps a second copy until it is read. `invalidateFramebuffer` makes Safari much slower: do not use it.
+- When the browser takes the WebGL context away, `generate` loads the model again and then replies. That needs a file or a download: a buffer is gone after the load.
+- The replies can differ from the ones of the JavaScript mode in some words, because the KV cache has 16 bits here and 8 bits there.
+- In Chrome it uses more RAM than the JavaScript mode while it replies (with Gemma 3 1B, about 170 MB more in WebGL 2 and 260 MB in WebGL 1). Most of it is what macOS and Chrome take for any drawing, and it is released a few seconds later.
+- `node tests.js perf` runs in Node.js, so it does not measure WebGL: test it in a browser, with WebGL 2 and also with WebGL 1.
+
+**Between calls.** The KV cache is kept after a reply. On the next `generate`, the positions whose tokens match the start of the new prompt are reused, so a chat does not recompute its whole history every turn.
 
 ## C engine (`llama3pure-c-engine.c`)
 
@@ -101,11 +113,11 @@ After any change to this file, rebuild with `make llama3pure` and test with that
 A single-page chat application in one file, with its styles and script inside, written in ES5.
 
 - It creates a Web Worker from `llama3pure-js-engine.js`, so it must be served by a web server next to that file.
-- The model is chosen from disk (read with `FileReader`) or downloaded from a URL in chunks with `XMLHttpRequest` range requests. The `ArrayBuffer` is transferred to the worker, not copied. Every downloaded chunk is released as soon as it is copied into the final buffer (`freeBuffer`), without waiting for the garbage collector.
+- The model is chosen from disk (the `File` goes to the worker, which reads it in pieces) or downloaded from a URL in pieces with `XMLHttpRequest` range requests: the worker asks for every piece and the page transfers it (`downloadPiece`), so the model is never whole in the memory of the page. When the server does not give the size or ignores the ranges, the file is downloaded whole and its `ArrayBuffer` is transferred to the worker.
 - It keeps the chat history, sends it whole with every `generate` message and renders the reply while the `token` messages arrive (Markdown to HTML, code blocks with a copy button). Several spaces between two words are shown as one, except in the code and in the indentation of the lines; the history keeps the reply as the model wrote it.
 - A reply can be regenerated, alternative replies can be browsed, and the last prompt can be edited.
 - The settings (gear icon) hold the theme and the context size, which can be changed until a model is loaded.
-- The interface texts are in English and Spanish, chosen from the browser language. Messages for situations reported by the engine (such as a prompt that exceeds the context) are written here, not in the engine.
+- The interface texts are in English and Spanish, chosen from the browser language. Messages for situations reported by the engine (such as a prompt that exceeds the context or a model that can't be loaded) are written here, not in the engine.
 
 ## Web standalone client (`llama3pure-web-standalone.htm`)
 
@@ -119,11 +131,11 @@ Two things must always hold:
 ## Testing
 
 ```bash
-node tests.js        # every model found in the folder, with the C engine and with Node.js
-node tests.js perf   # 5 timed rounds of every model with the engine and 5 with the dev engine, alternated, and a report
+node tests.js        # every model found in the folder with the C engine, and the Q8_0 ones with Node.js
+node tests.js perf   # 5 timed rounds of every Q8_0 model with the engine and 5 with the dev engine, alternated, and a report
 ```
 
-`node tests.js perf` compares `llama3pure-js-engine-dev.js` (the engine with a possible improvement, placed next to the engine) with `llama3pure-js-engine.js`. It runs every model found in the folder, one process at a time: 5 rounds with `llama3pure-js-engine.js` and 5 rounds with `llama3pure-js-engine-dev.js`, alternated (engine, dev engine, engine, dev engine and so on) so the order of the runs does not favor either of them. If the dev engine is missing it says so and measures nothing. In every round it holds a chat of two turns with each one (the two questions of the normal tests, with the reply to the first one sent back in the history of the second), and measures, for every model, the columns of the report below, followed by the columns of the second turn and by the two replies: the process memory at the start, after reading, after loading, after generating and at its peak, and the time to load, to prefill, to the first token, per token and in total. The prefill time is the time to the first token minus the average time per token. It also measures two exact counters after the load and after each turn, each one read after a forced garbage collection so that only the memory still in use is counted: the JavaScript heap (`RAM heap ...`, also measured at the start) and the bytes of the buffers of the engine without the model file (`RAM buffers ...`). The memory of the process is always read before the collection, and the time of the collections is not counted in the total. After the 10 rounds it makes one more run of every model with each engine to find the exact peaks (`RAM heap peak` and `RAM buffers peak`): that run forces a collection on every token, so its times are not used, and one run per engine is enough because the counters are exact. The peaks are measured from the first token on: what the prefill uses and releases before it is not in them. Model file names can be given after `perf` to run only those. It runs at temperature 0, so the same engine gives the same replies in every run and two versions of the engine can be compared column by column; a reply that changes means the output of the engine changed. Nothing is saved to a file: when the 10 rounds are over it prints one report of the dev engine with respect to the engine: for every model, the instances where the dev engine is faster, slower or equal and where it uses less, more or the same RAM, with the percentage of difference between the averages of the 5 rounds, and whether the replies are identical. Next to every percentage it says whether the rounds of both engines overlap: `(no overlap)` means that every round of one engine is on the same side of every round of the other one, so the difference is firm in that execution; `(overlap)` means that the rounds are mixed. The last line counts the instances without overlap. The two exact peaks are marked `(one run per engine)` instead, because they have no rounds to compare.
+`node tests.js perf` compares `llama3pure-js-engine-dev.js` (the engine with a possible improvement, placed next to the engine) with `llama3pure-js-engine.js`. It runs every Q8_0 model found in the folder, one process at a time: 5 rounds with `llama3pure-js-engine.js` and 5 rounds with `llama3pure-js-engine-dev.js`, alternated (engine, dev engine, engine, dev engine and so on) so the order of the runs does not favor either of them. If the dev engine is missing it says so and measures nothing. In every round it holds a chat of two turns with each one (the two questions of the normal tests, with the reply to the first one sent back in the history of the second), and measures, for every model, the columns of the report below, followed by the columns of the second turn and by the two replies: the process memory at the start, after reading, after loading, after generating and at its peak, and the time to load, to prefill, to the first token, per token and in total. The prefill time is the time to the first token minus the average time per token. It also measures two exact counters after the load and after each turn, each one read after a forced garbage collection so that only the memory still in use is counted: the JavaScript heap (`RAM heap ...`, also measured at the start) and the bytes of the buffers of the engine without the model file (`RAM buffers ...`). The memory of the process is always read before the collection, and the time of the collections is not counted in the total. After the 10 rounds it makes one more run of every model with each engine to find the exact peaks (`RAM heap peak` and `RAM buffers peak`): that run forces a collection on every token, so its times are not used, and one run per engine is enough because the counters are exact. The peaks are measured from the first token on: what the prefill uses and releases before it is not in them. Model file names can be given after `perf` to run only those. It runs at temperature 0, so the same engine gives the same replies in every run and two versions of the engine can be compared column by column; a reply that changes means the output of the engine changed. Nothing is saved to a file: when the 10 rounds are over it prints one report of the dev engine with respect to the engine: for every model, the instances where the dev engine is faster, slower or equal and where it uses less, more or the same RAM, with the percentage of difference between the averages of the 5 rounds, and whether the replies are identical. Next to every percentage it says whether the rounds of both engines overlap: `(no overlap)` means that every round of one engine is on the same side of every round of the other one, so the difference is firm in that execution; `(overlap)` means that the rounds are mixed. The last line counts the instances without overlap. The two exact peaks are marked `(one run per engine)` instead, because they have no rounds to compare.
 
 ## Rules for every improvement or fix
 

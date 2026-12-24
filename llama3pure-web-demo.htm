@@ -289,6 +289,8 @@
           error_filesize:
             "Error. Due to universal browser memory constraints regarding ArrayBuffer size limits, this Web engine can only read GGUF files up to 2 GB.",
           error_download: "Error. Something went wrong during the download process.",
+          error_model:
+            "Error. The model could not be loaded: only Llama 3 and Gemma 3 GGUF files with Q8_0 weights are supported.",
           error_context:
             "Context length exceeded: the prompt has {prompt} tokens and the limit is {limit}.",
         },
@@ -325,6 +327,8 @@
             "Error. Debido a las restricciones de memoria de los navegadores con el tama\xF1o de los ArrayBuffer, este motor Web no puede leer archivos GGUF que superen los 2 GB.",
           error_download:
             "Error. Ha ocurrido un problema durante el proceso de descarga.",
+          error_model:
+            "Error. No se pudo cargar el modelo: solo se admiten archivos GGUF de Llama 3 y Gemma 3 con pesos Q8_0.",
           error_context:
             "Se super\xF3 el tama\xF1o del contexto: el prompt tiene {prompt} tokens y el l\xEDmite es {limit}.",
         },
@@ -383,6 +387,8 @@
       var TOP_K = 40
 
       var worker = null
+      var loadingMessage = null
+      var workerDownload = null
       var reply = ""
       var stableReplyLength = 0
       var stableReplyNodes = 0
@@ -492,6 +498,28 @@
               // loading...
               var replyCounter = document.getElementsByClassName("reply").length - 1
               lastReply = document.getElementsByClassName("reply")[replyCounter]
+
+              // the worker says how much it has read, and only a download shows it
+              if (workerDownload && data.total > 0) {
+                if (data.loaded < data.total) {
+                  showProgress(data.loaded, data.total)
+                } else {
+                  loadingMessage.innerText = t("loading")
+                }
+              }
+              break
+
+            case "read":
+              // the worker needs a part of the model that is being downloaded
+              downloadPiece(data.at, data.length, 3)
+              break
+
+            case "error":
+              // the memory of the worker is released
+              worker.terminate()
+              loadingMessage.innerText = t(
+                data.error === "read" ? "error_download" : "error_model"
+              )
               break
 
             case "loaded":
@@ -592,10 +620,12 @@
         })
       }
 
+      // the model is an ArrayBuffer, the files of the uploader, or the url and the
+      // size of a file to download
       function initialize(data) {
         var content = document.querySelector(".content")
 
-        var loadingMessage = document.createElement("span")
+        loadingMessage = document.createElement("span")
         loadingMessage.className = "reply"
         loadingMessage.innerText = t("loading")
 
@@ -605,7 +635,16 @@
         content.appendChild(loadingMessage)
 
         var isBuffer = data instanceof ArrayBuffer
-        var dataSize = isBuffer ? data.byteLength : data[0].size
+        var isDownload = !isBuffer && typeof data.url === "string"
+        var dataSize = 0
+
+        if (isBuffer) {
+          dataSize = data.byteLength
+        } else if (isDownload) {
+          dataSize = data.size
+        } else {
+          dataSize = data[0].size
+        }
 
         if (dataSize >= 2147483648) {
           loadingMessage.innerText = t("error_filesize")
@@ -614,31 +653,31 @@
 
         initWorker()
 
-        function sendToWorker(arrayBuffer) {
-          worker.postMessage(
-            {
-              type: "load",
-              model: arrayBuffer,
-              maxTokens: MAX_TOKENS,
-              contextSize: CONTEXT_SIZE,
-              temperature: TEMPERATURE,
-              topP: TOP_P,
-              topK: TOP_K,
-            },
-            [arrayBuffer]
-          )
+        var message = {
+          type: "load",
+          maxTokens: MAX_TOKENS,
+          contextSize: CONTEXT_SIZE,
+          temperature: TEMPERATURE,
+          topP: TOP_P,
+          topK: TOP_K,
         }
 
+        workerDownload = null
+
+        // a picked file and a download are read by the worker, piece by piece, so
+        // the whole file doesn't have to be in the memory of the page
         if (isBuffer) {
-          sendToWorker(data)
+          message.model = data
+          worker.postMessage(message, [data])
+        } else if (isDownload) {
+          workerDownload = data
+          showProgress(0, data.size)
+          message.isRemote = true
+          message.size = data.size
+          worker.postMessage(message)
         } else {
-          var reader = new FileReader()
-
-          reader.addEventListener("load", function (event) {
-            sendToWorker(event.target.result)
-          })
-
-          reader.readAsArrayBuffer(data[0])
+          message.file = data[0]
+          worker.postMessage(message)
         }
       }
 
@@ -1818,27 +1857,19 @@
         }
       }
 
-      // the model is downloaded in chunks using Range requests, and every chunk
-      // is copied into one ArrayBuffer allocated with the final size. a single
-      // XHR with responseType "arraybuffer" keeps every received piece and then
-      // copies all of them into a new ArrayBuffer, so for a moment the model is
-      // twice in RAM and ios safari runs out of memory. no fetch here because
-      // the entire project is compatible with pre 2015 environments.
-      var DOWNLOAD_CHUNK_SIZE = 16777216
+      function showProgress(loaded, total) {
+        var percent = Math.round((loaded / total) * 100)
+        loadingMessage.innerText = t("downloading") + " " + percent + "%"
+      }
+
+      function showError() {
+        loadingMessage.innerText = t("error_download")
+      }
 
       function downloadFile(url, button, content) {
         content.removeChild(button)
 
-        var downloadStatus = appendMessage("reply", t("downloading") + " 0%")
-
-        function showProgress(loaded, total) {
-          var percent = Math.round((loaded / total) * 100)
-          downloadStatus.innerText = t("downloading") + " " + percent + "%"
-        }
-
-        function showError() {
-          downloadStatus.innerText = t("error_download")
-        }
+        loadingMessage = appendMessage("reply", t("downloading") + " 0%")
 
         // the HEAD request gets the final size and the url after the redirects
         var head = new XMLHttpRequest()
@@ -1847,18 +1878,18 @@
         head.addEventListener("load", function () {
           var total = parseInt(head.getResponseHeader("Content-Length"), 10)
 
-          // without the final size the buffer can't be allocated up front
+          // without the final size it can't be downloaded in pieces
           if (head.status !== 200 || !(total > 0)) {
             downloadFileXHR(url, showProgress, showError)
             return
           }
 
           if (total >= 2147483648) {
-            downloadStatus.innerText = t("error_filesize")
+            loadingMessage.innerText = t("error_filesize")
             return
           }
 
-          downloadFileChunks(head.responseURL || url, total, showProgress, showError)
+          initialize({ url: head.responseURL || url, size: total })
         })
 
         head.addEventListener("error", function () {
@@ -1868,75 +1899,37 @@
         head.send()
       }
 
-      // a transferred buffer leaves the memory right away, without waiting for the
-      // garbage collector
-      function freeBuffer(buffer) {
-        var channel = new MessageChannel()
-        channel.port2.close()
-        channel.port1.postMessage(null, [buffer])
-        channel.port1.close()
-      }
+      // the worker asks for the model piece by piece, and every piece is transferred
+      // to it, so the entire model is never in the memory of the page. no fetch here
+      // because the entire project is compatible with pre 2015 environments.
+      function downloadPiece(at, length, retries) {
+        var total = workerDownload.size
 
-      function downloadFileChunks(url, total, showProgress, showError) {
-        var buffer = null
+        var xhr = new XMLHttpRequest()
+        xhr.open("GET", workerDownload.url, true)
+        xhr.responseType = "arraybuffer"
+        xhr.setRequestHeader("Range", "bytes=" + at + "-" + (at + length - 1))
 
-        try {
-          buffer = new ArrayBuffer(total)
-        } catch (err) {
-          showError()
-          return
-        }
+        xhr.addEventListener("progress", function (event) {
+          showProgress(at + event.loaded, total)
+        })
 
-        var bytes = new Uint8Array(buffer)
-        var loaded = 0
+        xhr.addEventListener("loadend", function () {
+          var piece = xhr.response
 
-        function downloadChunk() {
-          var end = Math.min(loaded + DOWNLOAD_CHUNK_SIZE, total) - 1
-
-          var xhr = new XMLHttpRequest()
-          xhr.open("GET", url, true)
-          xhr.responseType = "arraybuffer"
-          xhr.setRequestHeader("Range", "bytes=" + loaded + "-" + end)
-
-          xhr.addEventListener("progress", function (event) {
-            showProgress(loaded + event.loaded, total)
-          })
-
-          xhr.addEventListener("load", function () {
-            var chunk = xhr.response
-
+          if (xhr.status === 206 && piece && piece.byteLength === length) {
+            worker.postMessage({ type: "piece", buffer: piece }, [piece])
+          } else if (xhr.status === 200 && piece && piece.byteLength === total) {
             // the server ignored the Range header and sent the entire file
-            if (xhr.status === 200 && chunk && chunk.byteLength === total) {
-              initialize(chunk)
-              return
-            }
+            initialize(piece)
+          } else if (retries > 0) {
+            downloadPiece(at, length, retries - 1)
+          } else {
+            worker.postMessage({ type: "piece", buffer: null })
+          }
+        })
 
-            if (
-              xhr.status !== 206 ||
-              !chunk ||
-              chunk.byteLength !== end - loaded + 1
-            ) {
-              showError()
-              return
-            }
-
-            bytes.set(new Uint8Array(chunk), loaded)
-            freeBuffer(chunk)
-            loaded = end + 1
-
-            if (loaded < total) {
-              downloadChunk()
-            } else {
-              initialize(buffer)
-            }
-          })
-
-          xhr.addEventListener("error", showError)
-
-          xhr.send()
-        }
-
-        downloadChunk()
+        xhr.send()
       }
 
       function downloadFileXHR(url, showProgress, showError) {

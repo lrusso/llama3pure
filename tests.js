@@ -82,6 +82,9 @@ const models = [
   "Meta-Llama-3-8B-Instruct-fp16.gguf",
 ]
 
+// the JavaScript engine only runs Q8_0 models, the C engine runs all of them
+const jsModels = models.filter((model) => model.endsWith("Q8_0.gguf"))
+
 const readFileAsArrayBuffer = (filePath) => {
   const fd = fs.openSync(filePath, "r")
   const fileSize = fs.fstatSync(fd).size
@@ -522,7 +525,7 @@ const runPerformanceOfModel = (engineFile, model, exactPeak) => {
   return result.status === 0 && output.length > 0 ? JSON.parse(output) : null
 }
 
-// every model found in the folder (or the ones given as arguments), one process at a
+// every Q8_0 model found in the folder (or the ones given as arguments), one process at a
 // time so the memory of a model is not counted in the next one. the rounds alternate
 // (engine, dev engine, engine, dev engine...) so the order does not favor either of
 // them. after the rounds, one more run per engine and model looks for the exact peaks,
@@ -534,7 +537,7 @@ const testPerformance = (requestedModels) => {
     return
   }
 
-  const perfModels = (requestedModels.length > 0 ? requestedModels : models).filter(
+  const perfModels = (requestedModels.length > 0 ? requestedModels : jsModels).filter(
     (model) => fs.existsSync(path.resolve(__dirname, model))
   )
   const results = {}
@@ -578,6 +581,7 @@ const testPerformance = (requestedModels) => {
 
 const testAllModels = () => {
   const availableModels = models.filter((model) => fs.existsSync(model))
+  const availableJsModels = jsModels.filter((model) => fs.existsSync(model))
 
   const jsBuildExists = fs.existsSync(ENGINE)
   const nativeBuildExists =
@@ -592,15 +596,13 @@ const testAllModels = () => {
     })
   }
 
-  if (jsBuildExists && availableModels.length > 0) {
+  if (jsBuildExists && availableJsModels.length > 0) {
     console.log("\x1b[1mRunning Node.js tests...\x1b[0m")
     loadEngine(ENGINE)
 
-    models.forEach(function (model) {
-      if (fs.existsSync(model)) {
-        console.log("\x1b[1m" + model + "\x1b[0m")
-        testModelUsingNode(model)
-      }
+    availableJsModels.forEach(function (model) {
+      console.log("\x1b[1m" + model + "\x1b[0m")
+      testModelUsingNode(model)
     })
   }
 }
