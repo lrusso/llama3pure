@@ -5365,6 +5365,11 @@ function tokenToBytes(token) {
     return new Uint8Array([byte])
   }
 
+  // Gemma (SentencePiece): the text of the token, with \u2581 as the space
+  if (config.isGemma) {
+    return encodeStringToUTF8(piece.replace(/\u2581/g, " "))
+  }
+
   buildTiktokenMap()
 
   // Pre-allocated buffer: each char maps to at most 4 UTF-8 bytes
@@ -5411,37 +5416,6 @@ function tokenToBytes(token) {
   }
 
   return buf.subarray(0, len)
-}
-
-function decodeToken(token) {
-  if (token < 0 || token >= tokenizer.vocabSize) {
-    return ""
-  }
-  var piece = vocabString(token)
-  if (!piece) {
-    return ""
-  }
-
-  // Handle <0xNN> byte tokens
-  if (
-    piece.length === 6 &&
-    piece.charAt(0) === "<" &&
-    piece.charAt(1) === "0" &&
-    piece.charAt(2) === "x"
-  ) {
-    var hex = piece.substring(3, 5)
-    var byte = parseInt(hex, 16)
-    return String.fromCharCode(byte)
-  }
-
-  // For Gemma (SentencePiece), just replace \u2581 with space
-  if (config.isGemma) {
-    return piece.replace(/\u2581/g, " ")
-  }
-
-  // For Llama (tiktoken), decode UTF-8 bytes to string
-  var bytes = tokenToBytes(token)
-  return decodeUTF8(bytes)
 }
 
 // Text is split in words before the tokens are searched. Letters and digits of the
@@ -5604,8 +5578,9 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
   // <|begin_of_text|>
   tokens.push(bosToken)
 
-  // System prompt if provided
-  if (sysPrompt && sysPrompt.length > 0) {
+  // System prompt if provided (only the Llama template trims it)
+  sysPrompt = sysPrompt ? sysPrompt.trim() : ""
+  if (sysPrompt.length > 0) {
     tokens.push(startHeader)
     var sysTokens = bpeEncode("system")
     for (var i = 0; i < sysTokens.length; i = i + 1) {
@@ -5659,13 +5634,14 @@ function encodeLlama3Chat(chatHistory, sysPrompt) {
 }
 
 // Returns the text of a chat history message: model messages keep it in a
-// "response" array and the rest of them in "text"
+// "response" array and the rest of them in "text". The chat templates of both
+// models remove the spaces and line breaks around it
 function getMessageContent(message) {
   if (message.type === "model") {
-    return message.response.join("")
+    return message.response.join("").trim()
   }
 
-  return message.text
+  return message.text.trim()
 }
 
 function encodeGemma3Chat(chatHistory, sysPrompt) {
@@ -5775,8 +5751,8 @@ function generate(chatHistory) {
   // Token stream for repeat detection (avoids string search on growing output)
   var generatedTokens = []
 
-  // Streaming UTF-8 decoder for Llama (sequences cut by token boundaries)
-  var streamDecoder = config.isGemma ? null : createStreamingUTF8Decoder()
+  // Streaming UTF-8 decoder (a character can be cut in several tokens)
+  var streamDecoder = createStreamingUTF8Decoder()
 
   var effectiveMaxTokens = maxTokens
   if (effectiveMaxTokens <= 0 || effectiveMaxTokens > config.seqLen) {
@@ -5853,14 +5829,7 @@ function generate(chatHistory) {
       // Track generated tokens for repeat detection
       generatedTokens.push(next)
 
-      var decoded
-      if (config.isGemma) {
-        decoded = decodeToken(next)
-      } else {
-        // For Llama, use streaming decoder to handle multi-byte UTF-8 across tokens
-        var bytes = tokenToBytes(next)
-        decoded = streamDecoder.decode(bytes, true)
-      }
+      var decoded = streamDecoder.decode(tokenToBytes(next), true)
 
       // Buffer newlines - only output if followed by non-end token
       if (decoded === "\n") {
@@ -5911,12 +5880,10 @@ function generate(chatHistory) {
   }
 
   // Flush any remaining bytes in the decoder
-  if (!config.isGemma) {
-    var remaining = streamDecoder.decode()
-    if (remaining.length > 0) {
-      output = output + remaining
-      postMessage({ type: "token", token: remaining })
-    }
+  var remaining = streamDecoder.decode()
+  if (remaining.length > 0) {
+    output = output + remaining
+    postMessage({ type: "token", token: remaining })
   }
 
   // Release the scratch of this call (logits included)

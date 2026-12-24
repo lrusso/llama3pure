@@ -37,7 +37,7 @@ Both engines do the same steps in the same order:
 
 1. **Parse the GGUF file**: header, metadata (architecture, dimensions, tokenizer vocabulary) and the tensor table.
 2. **Load the weights**: the large matrices stay quantized, exactly as they are in the file, and are read in place. Only small tensors (normalization weights) are turned into floats. Nothing is dequantized ahead of time, because that would multiply the memory used.
-3. **Encode the chat**: the chat history is turned into tokens with the model's chat template. Llama uses header tokens and a tiktoken-style vocabulary; Gemma uses turn tokens and a SentencePiece-style vocabulary, with the system prompt merged into the first user message. The text is split into words, and in every word the pair of neighbours whose token has the lowest id is joined until no pair is a token (the ids are in the order of the merges in both vocabularies). Taking the longest token instead gives other tokens than the ones the model was trained with, and misspelled replies.
+3. **Encode the chat**: the chat history is turned into tokens with the model's chat template. Llama uses header tokens and a tiktoken-style vocabulary; Gemma uses turn tokens and a SentencePiece-style vocabulary, with the system prompt merged into the first user message. The spaces and line breaks around every message are removed, as the templates do; the system prompt is trimmed only with Llama, because the Gemma template leaves it as it is. The text is split into words, and in every word the pair of neighbours whose token has the lowest id is joined until no pair is a token (the ids are in the order of the merges in both vocabularies). Taking the longest token instead gives other tokens than the ones the model was trained with, and misspelled replies.
 4. **Prefill**: the prompt tokens go through the transformer in batches of up to 32 tokens (`PREFILL_BATCH_SIZE`). Each weight row is dequantized once into a small reusable buffer and applied to several tokens.
 5. **Generate**: one token at a time. Each step runs the transformer for a single token with kernels that read the quantized weights directly, computes the logits over the vocabulary and samples the next token (temperature, top-k, top-p).
 6. **Stop** on the end-of-sequence or end-of-turn token, when the token limit is reached, or when the output is stuck repeating itself.
@@ -47,6 +47,7 @@ Common details:
 - **Supported weight formats**: F32, F16, BF16, Q8_0, the block-32 formats (Q4_0, Q4_1, Q5_0, Q5_1, IQ4_NL) and the K-quants (Q2_K to Q6_K). Each format has its own dequantizer and its own matrix kernels.
 - **KV cache**: the keys and values of attention are stored quantized to Q8_0, and the cache grows as the conversation gets longer instead of being reserved for the whole context. The JavaScript engine makes room for the whole prompt at once before the prefill, so no old copies are left behind while it reads.
 - **Gemma specifics**: sliding-window attention on the local layers, extra normalization steps, GELU activation and soft-capping of the final logits. Llama uses SiLU.
+- **Tokens to text**: a character can be cut in several tokens, so the text of the tokens is joined as bytes and read as UTF-8. The Gemma vocabulary has a token for every single byte (`<0x00>` to `<0xFF>`), used for the characters that have no token of their own. Gemma also has a token for two spaces in a row and often picks it after a period: it is part of the reply of the model, not an error of the engine.
 - **Context limit**: when the prompt does not fit in the context (or in the token limit), nothing is computed. The JavaScript engine reports it with a `complete` message whose `output` is `null`; the C engine prints a "Context length exceeded" line.
 
 ## JavaScript engine (`llama3pure-js-engine.js`)
@@ -99,7 +100,7 @@ A single-page chat application in one file, with its styles and script inside, w
 
 - It creates a Web Worker from `llama3pure-js-engine.js`, so it must be served by a web server next to that file.
 - The model is chosen from disk (read with `FileReader`) or downloaded from a URL in chunks with `XMLHttpRequest` range requests. The `ArrayBuffer` is transferred to the worker, not copied.
-- It keeps the chat history, sends it whole with every `generate` message and renders the reply while the `token` messages arrive (Markdown to HTML, code blocks with a copy button).
+- It keeps the chat history, sends it whole with every `generate` message and renders the reply while the `token` messages arrive (Markdown to HTML, code blocks with a copy button). Several spaces between two words are shown as one, except in the code and in the indentation of the lines; the history keeps the reply as the model wrote it.
 - A reply can be regenerated, alternative replies can be browsed, and the last prompt can be edited.
 - The settings (gear icon) hold the theme and the context size, which can be changed until a model is loaded.
 - The interface texts are in English and Spanish, chosen from the browser language. Messages for situations reported by the engine (such as a prompt that exceeds the context) are written here, not in the engine.
