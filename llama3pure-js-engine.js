@@ -48,50 +48,58 @@ var PREFILL_BATCH_SIZE = 32
 // ----------------------------------------------------------------------------
 // UTF-8 decoding
 
+// Bytes of the character at i, 0 when the end of the bytes cuts it, or minus the
+// number of damaged bytes
+function utf8Size(bytes, i) {
+  var b0 = bytes[i]
+  if (b0 < 0x80) {
+    return 1
+  }
+  if (b0 < 0xc2 || b0 > 0xf4) {
+    return -1
+  }
+  var size = b0 < 0xe0 ? 2 : b0 < 0xf0 ? 3 : 4
+  // The second byte has a shorter range after some first bytes
+  var low = b0 === 0xe0 ? 0xa0 : b0 === 0xf0 ? 0x90 : 0x80
+  var high = b0 === 0xed ? 0x9f : b0 === 0xf4 ? 0x8f : 0xbf
+  for (var k = 1; k < size; k++) {
+    if (i + k >= bytes.length) {
+      return 0
+    }
+    if (bytes[i + k] < low || bytes[i + k] > high) {
+      return -k
+    }
+    low = 0x80
+    high = 0xbf
+  }
+  return size
+}
+
+// Damaged bytes are read as U+FFFD, and a character cut at the end is left out
 function decodeUTF8(bytes) {
   var str = ""
   var i = 0
-  var len = bytes.length
-  while (i < len) {
-    var b0 = bytes[i]
-    if (b0 < 0x80) {
-      str = str + String.fromCharCode(b0)
-      i = i + 1
-    } else if ((b0 & 0xe0) === 0xc0) {
-      if (i + 1 < len) {
-        str = str + String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i + 1] & 0x3f))
-        i = i + 2
-      } else {
-        i = i + 1
+  var size = 1
+  while (i < bytes.length && size !== 0) {
+    size = utf8Size(bytes, i)
+    var cp = bytes[i]
+    if (size < 0) {
+      str = str + "\ufffd"
+      i = i - size
+    } else if (size > 0) {
+      if (size > 1) {
+        cp = cp & (0x7f >> size)
+        for (var k = 1; k < size; k++) {
+          cp = (cp << 6) | (bytes[i + k] & 0x3f)
+        }
       }
-    } else if ((b0 & 0xf0) === 0xe0) {
-      if (i + 2 < len) {
-        str =
-          str +
-          String.fromCharCode(
-            ((b0 & 0x0f) << 12) |
-              ((bytes[i + 1] & 0x3f) << 6) |
-              (bytes[i + 2] & 0x3f)
-          )
-        i = i + 3
-      } else {
-        i = i + 1
-      }
-    } else if ((b0 & 0xf8) === 0xf0) {
-      if (i + 3 < len) {
-        var cp =
-          ((b0 & 0x07) << 18) |
-          ((bytes[i + 1] & 0x3f) << 12) |
-          ((bytes[i + 2] & 0x3f) << 6) |
-          (bytes[i + 3] & 0x3f)
+      if (cp > 0xffff) {
         cp = cp - 0x10000
         str = str + String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff))
-        i = i + 4
       } else {
-        i = i + 1
+        str = str + String.fromCharCode(cp)
       }
-    } else {
-      i = i + 1
+      i = i + size
     }
   }
   return str
@@ -125,26 +133,18 @@ function createStreamingUTF8Decoder() {
       if (stream) {
         i = 0
         while (i < len) {
-          var b0 = combined[i]
-          var seqLen = 1
-          if ((b0 & 0xe0) === 0xc0) {
-            seqLen = 2
-          } else if ((b0 & 0xf0) === 0xe0) {
-            seqLen = 3
-          } else if ((b0 & 0xf8) === 0xf0) {
-            seqLen = 4
-          }
-          if (i + seqLen > len) {
+          var size = utf8Size(combined, i)
+          if (size === 0) {
             end = i
             break
           }
-          i = i + seqLen
+          i = i + (size < 0 ? -size : size)
         }
         for (i = end; i < len; i++) {
           pendingBytes.push(combined[i])
         }
       }
-      return decodeUTF8(end === len ? combined : combined.subarray(0, end))
+      return decodeUTF8(combined)
     },
   }
 }
@@ -3447,7 +3447,7 @@ var GPU_UNPACK = "vec4 q8(uint v){return vec4(ivec4(v<<24,v<<16,v<<8,v)>>24);}\n
 var GPU_TANH =
   "vec4 ftanh(vec4 v){vec4 x=clamp(v,-4.97,4.97);vec4 y=x*x;" +
   "vec4 r=(x*(135135.+y*(17325.+y*(378.+y))))/(135135.+y*(62370.+y*(3150.+28.*y)));" +
-  "return mix(r,sign(v),greaterThan(abs(v),vec4(4.)));}\n"
+  "return mix(r,sign(v),greaterThan(abs(v),vec4(4.97)));}\n"
 
 // Rotation of one texel of a Q or K head: from = first texel of the head in the
 // raw vector, j = texel inside the head, k = scale of the head
@@ -3859,7 +3859,7 @@ var GPU_FRAGMENT1 =
 var GPU_TANH1 =
   "vec4 ftanh(vec4 v){vec4 x=clamp(v,-4.97,4.97);vec4 y=x*x;" +
   "vec4 r=(x*(135135.+y*(17325.+y*(378.+y))))/(135135.+y*(62370.+y*(3150.+28.*y)));" +
-  "return mix(r,sign(v),step(4.,abs(v)));}\n"
+  "return mix(r,sign(v),step(4.97,abs(v)));}\n"
 
 var GPU_ROPE1 =
   "uniform int uLocal,uNormRow;\n" +
@@ -4144,7 +4144,9 @@ function gpuCreatePrograms1() {
       "s+=vec4(dot(q,get_uK(c.x+j,c.y)),dot(q,get_uK(c.x+j,c.y+1.))," +
       "dot(q,get_uK(c.x+j,c.y+2.)),dot(q,get_uK(c.x+j,c.y+3.)));}}" +
       "vec4 p=t+vec4(0.,1.,2.,3.);" +
-      "vec4 on=step(lim.x,p)*step(p,vec4(lim.y));gl_FragColor=s*on-1e30*(1.-on);}",
+      "vec4 on=step(lim.x,p)*step(p,vec4(lim.y));" +
+      "gl_FragColor=vec4(on.x>.5?s.x:-1e30,on.y>.5?s.y:-1e30," +
+      "on.z>.5?s.z:-1e30,on.w>.5?s.w:-1e30);}",
     ["uQ", "uK"]
   )
   p.values = gpuProgram1(

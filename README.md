@@ -1,6 +1,6 @@
 # llama3pure
 
-Three inference engines for Llama 3: pure C for desktop systems, pure JavaScript for Node.js, and pure JavaScript for Web environments. Supports both Llama and Gemma architectures. Try the Web engine [here](https://lrusso.github.io/llama3pure/llama3pure-web-demo.htm).
+Three inference engines for Llama 3: pure C for desktop systems, pure JavaScript for Node.js, and pure JavaScript for Web environments. Supports both Llama and Gemma architectures, with GGUF files in Q8_0 format only. Try the Web engine [here](https://lrusso.github.io/llama3pure/llama3pure-web-demo.htm).
 
 ![demo](https://github.com/lrusso/llama3pure/blob/main/README.gif?raw=true)
 
@@ -44,13 +44,13 @@ llama3pure.exe -model Llama3.gguf -chathistory chat.txt
 
 | Argument       | Required | Description                                                                                             |         Default Value          |
 | :------------- | :------: | :------------------------------------------------------------------------------------------------------ | :----------------------------: |
-| -model         |   Yes    | Path to a GGUF model file.                                                                              |               -                |
+| -model         |   Yes    | Path to a GGUF model file (Q8_0).                                                                       |               -                |
 | -prompt        |    No    | Input prompt text (single-turn, alternative to -chathistory).                                           |               -                |
 | -chathistory   |    No    | Path to a .txt file containing a JSON chat history (multi-turn, alternative to -prompt).                |               -                |
 | -system_prompt |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | -max_tokens    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | -context_size  |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| -temperature   |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
+| -temperature   |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.9               |
 | -top_p         |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
 | -top_k         |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
 | -debug         |    No    | Show detailed model loading and performance logs (including tok/s).                                     |            disabled            |
@@ -60,8 +60,6 @@ Sample chat history in [tests.txt](https://github.com/lrusso/llama3pure/blob/mai
 When the prompt doesn't fit in the context (or in `-max_tokens`), nothing is generated and the engine prints `Context length exceeded: the prompt has N tokens and the limit is M.`
 
 ## Running in Node.js
-
-Both engines run Q8_0 models only.
 
 - Step 1: Load a model
 
@@ -110,7 +108,7 @@ llama3pure({
 | systemPrompt |   string    |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | maxTokens    |   number    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | contextSize  |   number    |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
+| temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.9               |
 | topP         |   number    |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
 | topK         |   number    |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
 
@@ -171,7 +169,7 @@ worker.postMessage({
 | systemPrompt | string |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | maxTokens    | number |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | contextSize  | number |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| temperature  | number |    No    | Sampling temperature. Higher values produce more varied output.                                         |              0.9               |
+| temperature  | number |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.9               |
 | topP         | number |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
 | topK         | number |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
 
@@ -230,13 +228,13 @@ worker.onmessage = function (e) {
 }
 ```
 
-| Event    |     Fields      | Description                                                                              |
-| :------- | :-------------: | :--------------------------------------------------------------------------------------- |
-| progress |        -        | Emitted during model loading to indicate progress.                                       |
-| loaded   |        -        | Emitted once when the model has been fully loaded and is ready for inference.            |
-| error    | error (string)  | Emitted when the load fails: `read` (the file or the download) or `model` (not usable).  |
-| token    | token (string)  | Emitted for each token as it is generated, enabling real-time streaming of the response. |
-| complete | output (string) | Emitted when generation finishes. Contains the full generated text.                      |
+| Event    |         Fields         | Description                                                                                |
+| :------- | :--------------------: | :----------------------------------------------------------------------------------------- |
+| progress | loaded, total (number) | Emitted during model loading: bytes read and size of the file (one of them has no fields). |
+| loaded   |           -            | Emitted once when the model has been fully loaded and is ready for inference.              |
+| error    |     error (string)     | Emitted when the load fails: `read` (the file or the download) or `model` (not usable).    |
+| token    |     token (string)     | Emitted for each token as it is generated, enabling real-time streaming of the response.   |
+| complete |    output (string)     | Emitted when generation finishes. Contains the full generated text.                        |
 
 When the prompt doesn't fit in the context (or in `maxTokens`), nothing is generated: `complete` is emitted with `output` set to `null`, together with `promptTokens` (tokens of the prompt) and `tokenLimit` (the limit that was exceeded).
 
@@ -252,10 +250,13 @@ In both versions, the gear icon opens the settings: the theme (automatic, light 
 
 | MODEL                                                                                                                                                     |  C  | NODE.JS | WEB |
 | :-------------------------------------------------------------------------------------------------------------------------------------------------------- | :-: | :-----: | :-: |
+| [Gemma-3-270M-it-Q8_0.gguf](https://huggingface.co/unsloth/gemma-3-270m-it-GGUF/resolve/main/gemma-3-270m-it-Q8_0.gguf?download=true)                     | ✅  |   ✅    | ✅  |
 | [Gemma-3-1B-it-Q8_0.gguf](https://huggingface.co/unsloth/gemma-3-1b-it-GGUF/resolve/main/gemma-3-1b-it-Q8_0.gguf?download=true)                           | ✅  |   ✅    | ✅  |
 | [Llama-3.2-1B-Instruct-Q8_0.gguf](https://huggingface.co/bartowski/Llama-3.2-1B-Instruct-GGUF/resolve/main/Llama-3.2-1B-Instruct-Q8_0.gguf?download=true) | ✅  |   ✅    | ✅  |
-| [Llama-3.2-3B-Instruct-Q8_0.gguf](https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q8_0.gguf?download=true) | ✅  |   ✅    | ❌  |
-| [Gemma-3-4b-it-Q8_0.gguf](https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q8_0.gguf?download=true)                           | ✅  |   ✅    | ❌  |
+| [Llama-3.2-3B-Instruct-Q8_0.gguf](https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF/resolve/main/Llama-3.2-3B-Instruct-Q8_0.gguf?download=true) | ✅  |   ✅    | ✅  |
+| [Gemma-3-4b-it-Q8_0.gguf](https://huggingface.co/unsloth/gemma-3-4b-it-GGUF/resolve/main/gemma-3-4b-it-Q8_0.gguf?download=true)                           | ✅  |   ✅    | ✅  |
+
+The Web column was tested in Chrome with WebGL 2. The larger models need about as much free graphics memory as the size of their file.
 
 ## Special keys
 

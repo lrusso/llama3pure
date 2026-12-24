@@ -2980,7 +2980,7 @@ enum { CHAR_END, CHAR_OTHER, CHAR_LETTER, CHAR_DIGIT, CHAR_SPACE };
 // character is read as U+FFFD
 static uint32_t read_utf8(const unsigned char* s, int* len) {
     uint32_t c = s[0];
-    int n = c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
+    int n = c >= 0xf8 ? 1 : c >= 0xf0 ? 4 : c >= 0xe0 ? 3 : c >= 0xc0 ? 2 : 1;
     *len = 1;
     if (n == 1) return c < 0x80 ? c : 0xfffd;
     c &= 0x7f >> n;
@@ -3458,6 +3458,7 @@ static const char* parse_json_string(const char* p, char** out) {
                     len += write_utf8(buf + len, c);
                     break;
                 }
+                case '\0': free(buf); return NULL;
                 default:   buf[len++] = *p; break;
             }
         } else {
@@ -4198,7 +4199,7 @@ int main(int argc, char *argv[]) {
         printf("  -temperature   sampling temperature (default: 0.9, use 0.0 for greedy)\n");
         printf("  -top_p         top-P nucleus sampling threshold (default: 0.9)\n");
         printf("  -top_k         top-K sampling count (default: 40)\n");
-        printf("  -max_tokens    number of tokens to generate (default: 256)\n");
+        printf("  -max_tokens    maximum number of tokens, counting the prompt and the response (default: context size)\n");
         printf("  -context_size  context size for the AI model (default: model's max)\n");
         printf("  -debug         show detailed model loading and performance logs\n");
         printf("\nExamples:\n");
