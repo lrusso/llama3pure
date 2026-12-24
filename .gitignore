@@ -1,3 +1,4 @@
 *.gguf
 .DS_Store
 llama3pure-js-engine-dev.js
+llama3pure
