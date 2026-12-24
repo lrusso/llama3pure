@@ -1823,17 +1823,19 @@ function ensureKvCapacity(s, needed) {
   }
   var step = needed > 64 ? 64 : 16
   var newCap = Math.min(Math.ceil(needed / step) * step, s.seqLen)
+  // The chunks go last: if there is no memory for all, the ones that are ready can be
+  // used, and these two have more room than needed
+  var newTokens = new Int32Array(newCap)
+  newTokens.set(s.kvTokens.subarray(0, newCap))
+  // Scores of one position against every cached position (plain scratch)
+  s.att = new Float32Array(s.nHeads * newCap)
+  s.kvTokens = newTokens
   while (cap < newCap) {
     var size = Math.min(newCap - cap, 256)
     s.kv.push(new Int8Array(size * s.nLayers * s.kvPosBytes))
     cap = cap + size
     s.kvStart.push(cap)
   }
-  var newTokens = new Int32Array(cap)
-  newTokens.set(s.kvTokens.subarray(0, Math.min(s.kvTokens.length, cap)))
-  s.kvTokens = newTokens
-  // Scores of one position against every cached position (plain scratch)
-  s.att = new Float32Array(s.nHeads * cap)
 }
 
 // Gemma: drop the sliding-window layers of the chunks that the window will not
@@ -4621,6 +4623,8 @@ function gpuEnsureCapacity(needed) {
   } catch (err) {
     if (gpu.keys !== null) {
       gpuDeleteTarget(gpu.keys)
+    }
+    if (gpu.scores !== null) {
       gpuDeleteTarget(gpu.scores)
     }
     gpu.keys = null
@@ -4628,6 +4632,12 @@ function gpuEnsureCapacity(needed) {
     gpu.capacity = 0
     state.kvCount = 0
     state.kvTokens = new Int32Array(0)
+    // Or the GPU process died: then nothing can be read (gpuForward)
+    gpu.syncPixel[0] = NaN
+    gpuWait()
+    if (gpu.syncPixel[0] !== gpu.syncPixel[0]) {
+      gpuRelease()
+    }
     throw err
   }
 }
