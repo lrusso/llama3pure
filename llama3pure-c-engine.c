@@ -123,6 +123,8 @@ enum ggml_type {
 #define QK4_NL 32  // IQ4_NL block size
 #define Q8_0_BLOCK_SIZE 34  // 2 bytes FP16 scale + 32 bytes int8 quants
 #define PREFILL_BATCH_SIZE 32
+#define RELEASE_INTERVAL 64  // positions between two releases of the memory of the past ones
+#define VOCAB_STRIDE 32  // tokens per offset kept once the prompt is tokenized
 
 // Quantization block structures
 typedef struct {
@@ -449,7 +451,12 @@ void malloc_run_state(RunState* s, Config* p) {
     s->head_kv_byte_offsets = calloc(p->n_heads, sizeof(size_t));
     for (int h = 0; h < p->n_heads; h++) {
         s->head_q_offsets[h] = h * head_size;
+#ifdef _OPENMP
         s->head_att_offsets[h] = h * p->seq_len;
+#else
+        // The groups of heads run one after the other and share the same rows
+        s->head_att_offsets[h] = h % kv_mul * p->seq_len;
+#endif
         s->head_kv_indices[h] = h / kv_mul;
         s->head_kv_byte_offsets[h] = (h / kv_mul) * s->head_seq_bytes;
     }
@@ -5334,6 +5341,40 @@ static size_t gemma_whole(const unsigned char* s) {
     return 0;
 }
 
+// Give the whole pages inside [from, to) back to the system while the program runs:
+// they are replaced with untouched ones, so the block they belong to stays valid.
+// Nothing in them can be read again. On Windows they are kept until the end
+static void release_pages(void* from, void* to) {
+#if defined _WIN32
+    (void)from; (void)to;
+#else
+    uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    uintptr_t first = ((uintptr_t)from + page - 1) / page * page;
+    uintptr_t last = (uintptr_t)to / page * page;
+    if (first < last) {
+        mmap((void*)first, last - first, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    }
+#endif
+}
+
+// Release what no position from `pos` on reads: the RoPE rows of the positions before
+// it and, in the sliding window layers, the K and V that left the window
+static void release_past(RunState* s, Config* p, int pos) {
+    size_t rope_used = (size_t)pos * (s->head_size / 2);
+    release_pages(s->rope_cos_all, s->rope_cos_all + rope_used);
+    release_pages(s->rope_sin_all, s->rope_sin_all + rope_used);
+    if (!p->is_gemma3) return;
+    release_pages(s->rope_cos_swa_all, s->rope_cos_swa_all + rope_used);
+    release_pages(s->rope_sin_swa_all, s->rope_sin_swa_all + rope_used);
+    int start_t = pos - p->swa_window + 1;
+    if (p->swa_pattern <= 0 || p->swa_window <= 0 || start_t <= 0) return;
+    for (int i = 0; i < p->n_layers * p->n_kv_heads; i++) {
+        if (i / p->n_kv_heads % p->swa_pattern == p->swa_pattern - 1) continue;
+        uint8_t* head = s->key_cache + i * s->head_seq_bytes;
+        release_pages(head, head + (size_t)start_t * s->kv_pos_bytes);
+    }
+}
+
 // Tokenizer lookup: chained hash table over the bytes of every non-empty token
 // (head[hash & mask] = highest id of the chain, next[id] = the next lower one,
 // -1 ends it). Built in the scratch block on the first bpe_append() and dropped
@@ -5386,6 +5427,18 @@ static void build_vocab_hash(void) {
 static void free_vocab_hash(void) {
     vocab_hash_head = NULL;
     vocab_hash_next = NULL;
+    // From here on only the generated tokens are looked up, one per step: keep
+    // the start of one token of every VOCAB_STRIDE (see generated_token())
+    int n = (tokenizer.vocab_size + VOCAB_STRIDE - 1) / VOCAB_STRIDE;
+    for (int i = 0; i < n; i++) tokenizer.vocab_offsets[i] = tokenizer.vocab_offsets[i * VOCAB_STRIDE];
+    release_pages(tokenizer.vocab_offsets + n, tokenizer.vocab_offsets + tokenizer.vocab_size + 1);
+}
+
+// Token string by id once free_vocab_hash() has reduced the offsets
+static const char* generated_token(int id) {
+    const char* s = tokenizer.vocab_data + tokenizer.vocab_offsets[id / VOCAB_STRIDE];
+    for (int i = id % VOCAB_STRIDE; i > 0; i--) s += strlen(s) + 1;
+    return s;
 }
 
 // Token whose bytes are text[0 .. len), or -1
@@ -6022,9 +6075,11 @@ void generate_token(void) {
         logits_ready = 0;
     } else {
         if (state.logits != (float*)run_scratch) {
-            // First pass after a prefill that ended with its logits elsewhere
+            // First pass after the prefill: nothing else of the scratch block is needed
             use_logits_buffer(&state, &config);
+            release_pages(state.logits + config.vocab_size, (char*)run_scratch + run_scratch_size);
         }
+        if (pos % RELEASE_INTERVAL == 0) release_past(&state, &config, pos);
         transformer(token, pos, &config, &state, &weights, need_logits);
     }
     // Logits of position pos are ready
@@ -6180,7 +6235,7 @@ void generate_token(void) {
     // Skip special tokens like <|eot_id|>
     if (pos >= num_prompt_tokens - 1 && next != tokenizer.eot_token && next != tokenizer.eos_token) {
         // Decode tiktoken representation to normal text
-        char* decoded = decode_tiktoken(vocab_token(next));
+        char* decoded = decode_tiktoken(generated_token(next));
         if (decoded) {
             // Buffer newlines - only output if followed by non-end token
             if (strcmp(decoded, "\n") == 0) {
@@ -6633,7 +6688,6 @@ int main(int argc, char *argv[]) {
     // Batched prefill: all prompt tokens in batches; the last batch also leaves
     // the logits of the last token, so generate_token() starts by sampling it
     // instead of running that token through the weights again
-    int folded = 0;
     if (num_prompt_tokens > 1) {
         use_prefill_buffers(&state, &config);
         size_t prefill_bytes = prefill_buffers_size(&state, &config);
@@ -6650,18 +6704,15 @@ int main(int argc, char *argv[]) {
             if (bs > PREFILL_BATCH_SIZE) bs = PREFILL_BATCH_SIZE;
             int last = first_logits && pos + bs == prefill_end;
             if (last) state.logits = first_logits;
+            if (pos % RELEASE_INTERVAL == 0) release_past(&state, &config, pos);
             transformer_prefill(prompt_tokens, pos, bs, &config, &state, &weights, last);
             pos += bs;
         }
         if (first_logits) {
             pos = num_prompt_tokens - 1;
-            folded = 1;
             logits_ready = 1;
         }
         token = prompt_tokens[pos];
-    }
-    if (!folded) {
-        use_logits_buffer(&state, &config);
     }
 
     while (pos < max_tokens) {
