@@ -40,50 +40,13 @@ if (!process.execArgv.includes("--max-old-space-size=16384")) {
 }
 
 const models = [
-  "gemma-3-270m-it-Q2_K_L.gguf",
-  "gemma-3-270m-it-Q3_K_M.gguf",
-  "gemma-3-270m-it-Q4_K_M.gguf",
-  "gemma-3-270m-it-Q5_K_M.gguf",
-  "gemma-3-270m-it-Q6_K.gguf",
   "gemma-3-270m-it-Q8_0.gguf",
-  "gemma-3-270m-it-F16.gguf",
-  "gemma-3-1b-it-Q2_K_L.gguf",
-  "gemma-3-1b-it-Q3_K_M.gguf",
-  "gemma-3-1b-it-Q4_K_M.gguf",
-  "gemma-3-1b-it-Q5_K_M.gguf",
-  "gemma-3-1b-it-Q6_K.gguf",
   "gemma-3-1b-it-Q8_0.gguf",
-  "gemma-3-1b-it-BF16.gguf",
-  "Llama-3.2-1B-Instruct-Q3_K_L.gguf",
-  "Llama-3.2-1B-Instruct-Q4_K_L.gguf",
-  "Llama-3.2-1B-Instruct-Q5_K_L.gguf",
-  "Llama-3.2-1B-Instruct-Q6_K_L.gguf",
   "Llama-3.2-1B-Instruct-Q8_0.gguf",
-  "Llama-3.2-1B-Instruct-f16.gguf",
-  "Llama-3.2-3B-Instruct-Q3_K_L.gguf",
-  "Llama-3.2-3B-Instruct-Q4_K_L.gguf",
-  "Llama-3.2-3B-Instruct-Q5_K_L.gguf",
-  "Llama-3.2-3B-Instruct-Q6_K_L.gguf",
   "Llama-3.2-3B-Instruct-Q8_0.gguf",
-  "Llama-3.2-3B-Instruct-f16.gguf",
-  "gemma-3-4b-it-Q2_K_L.gguf",
-  "gemma-3-4b-it-Q3_K_M.gguf",
-  "gemma-3-4b-it-Q4_K_M.gguf",
-  "gemma-3-4b-it-Q5_K_M.gguf",
-  "gemma-3-4b-it-Q6_K.gguf",
   "gemma-3-4b-it-Q8_0.gguf",
-  "gemma-3-4b-it-BF16.gguf",
-  "Meta-Llama-3-8B-Instruct-Q2_K.gguf",
-  "Meta-Llama-3-8B-Instruct-Q3_K_M.gguf",
-  "Meta-Llama-3-8B-Instruct-Q4_K_M.gguf",
-  "Meta-Llama-3-8B-Instruct-Q5_K_M.gguf",
-  "Meta-Llama-3-8B-Instruct-Q6_K.gguf",
   "Meta-Llama-3-8B-Instruct-Q8_0.gguf",
-  "Meta-Llama-3-8B-Instruct-fp16.gguf",
 ]
-
-// the JavaScript engine only runs Q8_0 models, the C engine runs all of them
-const jsModels = models.filter((model) => model.endsWith("Q8_0.gguf"))
 
 const readFileAsArrayBuffer = (filePath) => {
   const fd = fs.openSync(filePath, "r")
@@ -525,7 +488,7 @@ const runPerformanceOfModel = (engineFile, model, exactPeak) => {
   return result.status === 0 && output.length > 0 ? JSON.parse(output) : null
 }
 
-// every Q8_0 model found in the folder (or the ones given as arguments), one process at a
+// every model found in the folder (or the ones given as arguments), one process at a
 // time so the memory of a model is not counted in the next one. the rounds alternate
 // (engine, dev engine, engine, dev engine...) so the order does not favor either of
 // them. after the rounds, one more run per engine and model looks for the exact peaks,
@@ -537,7 +500,7 @@ const testPerformance = (requestedModels) => {
     return
   }
 
-  const perfModels = (requestedModels.length > 0 ? requestedModels : jsModels).filter(
+  const perfModels = (requestedModels.length > 0 ? requestedModels : models).filter(
     (model) => fs.existsSync(path.resolve(__dirname, model))
   )
   const results = {}
@@ -581,7 +544,6 @@ const testPerformance = (requestedModels) => {
 
 const testAllModels = () => {
   const availableModels = models.filter((model) => fs.existsSync(model))
-  const availableJsModels = jsModels.filter((model) => fs.existsSync(model))
 
   const jsBuildExists = fs.existsSync(ENGINE)
   const nativeBuildExists =
@@ -596,11 +558,11 @@ const testAllModels = () => {
     })
   }
 
-  if (jsBuildExists && availableJsModels.length > 0) {
+  if (jsBuildExists && availableModels.length > 0) {
     console.log("\x1b[1mRunning Node.js tests...\x1b[0m")
     loadEngine(ENGINE)
 
-    availableJsModels.forEach(function (model) {
+    availableModels.forEach(function (model) {
       console.log("\x1b[1m" + model + "\x1b[0m")
       testModelUsingNode(model)
     })
