@@ -94,7 +94,7 @@ The engine has no user-facing text. Error situations are reported as data (for e
 - The vocabulary matrix is cut in textures of up to 32 MB. `gpuSettle` reads a texel of every new WebGL 1 texture, because Chrome keeps a second copy until it is read. `invalidateFramebuffer` makes Safari much slower: do not use it.
 - When the browser takes the WebGL context away, `generate` loads the model again and then replies. That needs a file or a download: a buffer is gone after the load.
 - The replies can differ from the ones of the JavaScript mode in some words, because the KV cache has 16 bits here and 8 bits there.
-- In Chrome it uses more RAM than the JavaScript mode while it replies (with Gemma 3 1B, about 170 MB more in WebGL 2 and 260 MB in WebGL 1). Most of it is what macOS and Chrome take for any drawing, and it is released a few seconds later.
+- In Chrome it uses more RAM than the JavaScript mode while it replies (with Gemma 3 1B, about 65 MB more in WebGL 2 and 90 MB in WebGL 1). Most of it is what macOS and Chrome take for any drawing, and it is released a few seconds later.
 - `node tests.js perf` runs in Node.js, so it does not measure WebGL: test it in a browser, with WebGL 2 and also with WebGL 1.
 
 **Between calls.** The KV cache is kept after a reply. On the next `generate`, the positions whose tokens match the start of the new prompt are reused, so a chat does not recompute its whole history every turn.

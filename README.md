@@ -273,7 +273,7 @@ The Web column was tested in Chrome with WebGL 2. The larger models need about a
 
 - The C engine gives back to the system the memory that it will not read again while it replies. The saving grows with the length of the conversation in Gemma models: with a prompt of about 1,700 tokens, the memory used by the engine, apart from the model file, peaks at about 20 MB instead of 39 MB. On Windows most of it is kept until the end.
 
-- In Web environments, the whole model runs in the GPU with WebGL 2, or with WebGL 1 when WebGL 2 isn't available. Without both of them, and in Node.js, everything runs in JavaScript. In Chrome, on an Apple M4 Pro, Gemma 3 1B takes about 13 ms per token with WebGL 2 and 15 ms with WebGL 1, instead of 260 ms in JavaScript. While it replies it uses about 170 MB more of RAM with WebGL 2 than in JavaScript, and about 260 MB more with WebGL 1; most of it is released a few seconds later.
+- In Web environments, the whole model runs in the GPU with WebGL 2, or with WebGL 1 when WebGL 2 isn't available. Without both of them, and in Node.js, everything runs in JavaScript. In Chrome, on an Apple M4 Pro, Gemma 3 1B takes about 13 ms per token with WebGL 2 and 15 ms with WebGL 1, instead of 260 ms in JavaScript. While it replies it uses about 65 MB more of RAM with WebGL 2 than in JavaScript, and about 90 MB more with WebGL 1; most of it is released a few seconds later.
 
 - The Web engine reads the GGUF file in pieces, so files of more than 2 GB can be opened when the graphics card has enough memory for the model. Without WebGL, the whole file has to fit in one ArrayBuffer, whose size limit depends on the browser. A download of 2 GB or more also needs a server that accepts range requests.
 
