@@ -4960,8 +4960,7 @@ function gpuForward(tokens, first, start, n, wantLogits) {
 // take it away (gpu is null if that was already seen)
 function isModelLost() {
   return (
-    state === null ||
-    (state.x === null && (gpu === null || gpu.gl.isContextLost()))
+    state === null || (state.x === null && (gpu === null || gpu.gl.isContextLost()))
   )
 }
 
@@ -5123,7 +5122,10 @@ function generate(chatHistory) {
       var last = generatedTokens.length - 1
       if (last >= 69 && pos % 10 === 0) {
         var r = 0
-        while (r < 60 && generatedTokens[last - r] === generatedTokens[last - r - 10]) {
+        while (
+          r < 60 &&
+          generatedTokens[last - r] === generatedTokens[last - r - 10]
+        ) {
           r = r + 1
         }
         if (r === 60) {
