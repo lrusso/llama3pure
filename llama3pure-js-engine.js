@@ -4968,7 +4968,7 @@ function generate(chatHistory) {
   // The model is loaded again when its WebGL context was lost
   if (isModelLost()) {
     if (source === null) {
-      throw new Error("WebGL: the graphics context was lost")
+      throw new Error("No model loaded or WebGL context lost")
     }
     loadSource(chatHistory)
     return null
