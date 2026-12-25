@@ -1453,7 +1453,9 @@ function loadWeights(gguf, onGpu) {
     }
     var off = baseOffset + t.offset
     if (t.type !== GGML_F32 || (off & 3) !== 0) {
-      throw new Error("Unsupported tensor (only aligned F32 norms): " + name)
+      throw new Error(
+        "The model could not be loaded: only Llama 3 and Gemma 3 GGUF files with Q8_0 weights are supported."
+      )
     }
     checkEnd(name, off + t.nElements * 4)
     if (onGpu) {
@@ -1470,7 +1472,9 @@ function loadWeights(gguf, onGpu) {
     }
     var off = baseOffset + t.offset
     if (t.type !== GGML_Q8_0 || (cols & 63) !== 0 || (off & 3) !== 0) {
-      throw new Error("Unsupported tensor (only Q8_0 matrices): " + name)
+      throw new Error(
+        "The model could not be loaded: only Llama 3 and Gemma 3 GGUF files with Q8_0 weights are supported."
+      )
     }
     var rowWords = ((cols >> 5) * Q8_0_BLOCK_SIZE) >> 2
     checkEnd(name, off + rows * rowWords * 4)

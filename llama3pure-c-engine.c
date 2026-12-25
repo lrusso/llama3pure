@@ -1862,7 +1862,7 @@ int init_weights_from_gguf(GGUFFile* gguf, Config* p, TransformerWeights* w) {
     for (uint64_t i = 0; i < gguf->n_tensors; i++) {
         GGUFTensor* tensor = &gguf->tensors[i];
         if (tensor->type != (tensor->ne[1] > 1 ? GGML_TYPE_Q8_0 : GGML_TYPE_F32)) {
-            fprintf(stderr, "Only Q8_0 models can be used: %s has another format\n", tensor->name);
+            fprintf(stderr, "Error. The model could not be loaded: only Llama 3 and Gemma 3 GGUF files with Q8_0 weights are supported.\n");
             return 0;
         }
     }
