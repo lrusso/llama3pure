@@ -34,8 +34,9 @@ function main() {
     systemPrompt: "You are a helpful assistant.",
     maxTokens: 256,
     contextSize: 2048,
-    temperature: 0.9,
-    topP: 0.9,
+    temperature: 0.8,
+    topP: 0.95,
+    minP: 0.05,
     topK: 40,
   })
 

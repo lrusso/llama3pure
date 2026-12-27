@@ -50,9 +50,10 @@ llama3pure.exe -model Llama3.gguf -chathistory chat.txt
 | -system_prompt |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | -max_tokens    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | -context_size  |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| -temperature   |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.9               |
-| -top_p         |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| -top_k         |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
+| -temperature   |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.8               |
+| -top_p         |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.95              |
+| -min_p         |    No    | Drops the tokens whose probability is below this fraction of the likeliest one. 0 disables it.          |              0.05              |
+| -top_k         |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: no limit.       |               40               |
 | -debug         |    No    | Show detailed model loading and performance logs (including tok/s).                                     |            disabled            |
 
 Sample chat history in [tests.txt](https://github.com/lrusso/llama3pure/blob/main/tests.txt). A message with `"type": "system"` sets the system prompt, taking precedence over `-system_prompt`. The spaces and line breaks around the user and model messages are removed before they are sent to the model.
@@ -94,8 +95,9 @@ llama3pure({
   systemPrompt: "You are a helpful assistant.",
   maxTokens: 256,
   contextSize: 2048,
-  temperature: 0.9,
-  topP: 0.9,
+  temperature: 0.8,
+  topP: 0.95,
+  minP: 0.05,
   topK: 40,
 })
 ```
@@ -108,9 +110,10 @@ llama3pure({
 | systemPrompt |   string    |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | maxTokens    |   number    |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | contextSize  |   number    |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.9               |
-| topP         |   number    |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| topK         |   number    |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
+| temperature  |   number    |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.8               |
+| topP         |   number    |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.95              |
+| minP         |   number    |    No    | Drops the tokens whose probability is below this fraction of the likeliest one. 0 disables it.          |              0.05              |
+| topK         |   number    |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: no limit.       |               40               |
 
 - Step 2: Generate a response
 
@@ -156,8 +159,9 @@ worker.postMessage({
   systemPrompt: "You are a helpful assistant.",
   maxTokens: 256,
   contextSize: 2048,
-  temperature: 0.9,
-  topP: 0.9,
+  temperature: 0.8,
+  topP: 0.95,
+  minP: 0.05,
   topK: 40,
 })
 ```
@@ -169,9 +173,10 @@ worker.postMessage({
 | systemPrompt | string |    No    | System prompt prepended to every conversation. An empty text is no system prompt.                       | `You are a helpful assistant.` |
 | maxTokens    | number |    No    | Maximum number of tokens of a conversation, counting the prompt and the response.                       |       -1 (context size)        |
 | contextSize  | number |    No    | Context window size (capped by the model's own limit).                                                  |          Model's max.          |
-| temperature  | number |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.9               |
-| topP         | number |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.9               |
-| topK         | number |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: the default.    |               40               |
+| temperature  | number |    No    | Sampling temperature. Higher values produce more varied output, and 0 always picks the likeliest token. |              0.8               |
+| topP         | number |    No    | Nucleus sampling threshold. Only tokens whose cumulative probability reaches this value are considered. |              0.95              |
+| minP         | number |    No    | Drops the tokens whose probability is below this fraction of the likeliest one. 0 disables it.          |              0.05              |
+| topK         | number |    No    | Top-K sampling. Only the K most probable tokens are considered at each step. 0 or less: no limit.       |               40               |
 
 - Step 2: Generate a response
 

@@ -3860,8 +3860,9 @@ void encode_llama3_chat(const char* prompt, const char* system_prompt, int* toke
 // ----------------------------------------------------------------------------
 // Global state
 
-float temperature = 0.9f;
-float top_p = 0.9f;
+float temperature = 0.8f;
+float top_p = 0.95f;
+float min_p = 0.05f;
 int top_k = 40;
 int max_tokens = -1;
 int context_size = 0;  // 0 means use model's default
@@ -3871,9 +3872,10 @@ TransformerWeights weights;
 RunState state;
 int *prompt_tokens = NULL;
 int num_prompt_tokens = 0;
-// Pre-allocated top-k sampling buffers (avoids repeated stack allocation per token)
+// Buffers of the sampling: the best tokens (all of them when top-k is off)
 int *top_k_idx_buf = NULL;
 float *top_k_val_buf = NULL;
+int top_k_size;
 int next;
 int token;
 int pos = 0;
@@ -3904,6 +3906,67 @@ static int step = 0;
 
 // The prefill left the logits of the current position in state.logits
 static int logits_ready = 0;
+
+// Puts value i of a heap of n values (the lowest one first) in its place
+static void sift_down(float* vals, int* ids, int n, int i) {
+    float val = vals[i];
+    int id = ids[i];
+    int c;
+    while ((c = 2 * i + 1) < n) {
+        if (c + 1 < n && vals[c + 1] < vals[c]) c++;
+        if (vals[c] >= val) break;
+        vals[i] = vals[c];
+        ids[i] = ids[c];
+        i = c;
+    }
+    vals[i] = val;
+    ids[i] = id;
+}
+
+// Leaves the k highest logits in vals, and their tokens in ids, the highest one first
+static void select_top(const float* logits, int vocab_size, int k, float* vals, int* ids) {
+    for (int i = 0; i < k; i++) {
+        vals[i] = logits[i];
+        ids[i] = i;
+    }
+    for (int i = k / 2 - 1; i >= 0; i--) sift_down(vals, ids, k, i);
+    for (int i = k; i < vocab_size; i++) {
+        if (logits[i] > vals[0]) {
+            vals[0] = logits[i];
+            ids[0] = i;
+            sift_down(vals, ids, k, 0);
+        }
+    }
+    // The lowest one goes to the end, and the heap gets one value shorter
+    for (int i = k - 1; i > 0; i--) {
+        float val = vals[i];
+        int id = ids[i];
+        vals[i] = vals[0];
+        ids[i] = ids[0];
+        vals[0] = val;
+        ids[0] = id;
+        sift_down(vals, ids, i, 0);
+    }
+}
+
+// How many of the k sorted logits are left after top-p and min-p, which go before
+// the temperature. sum: the one of the probabilities (the best one is 1)
+static int cut_top_p_min_p(const float* vals, int k, float sum) {
+    float max_v = vals[0];
+    int n = k;
+    // Top-P: keep the first tokens that together reach it
+    if (top_p < 1.0f) {
+        float total = 0.0f;
+        n = 0;
+        while (n < k && (n == 0 || total < top_p)) total += expf(vals[n++] - max_v) / sum;
+    }
+    // Min-P: drop the tokens whose probability is under min_p times the best one
+    if (min_p > 0.0f) {
+        float min_logit = max_v + logf(min_p);
+        while (n > 1 && vals[n - 1] < min_logit) n--;
+    }
+    return n;
+}
 
 void generate_token(void) {
     // Skip logit computation during prompt prefill (major speedup)
@@ -3956,68 +4019,22 @@ void generate_token(void) {
         if (temperature <= 0.0f) {
             next = argmax(state.logits, config.vocab_size);
         } else {
-            int k = top_k;
-            if (k > config.vocab_size) k = config.vocab_size;
-            // Use pre-allocated sampling buffers
             int* top_k_idx = top_k_idx_buf;
             float* top_k_val = top_k_val_buf;
-
-            // Initialize with first k logits
-            for (int i = 0; i < k; i++) {
-                top_k_idx[i] = i;
-                top_k_val[i] = state.logits[i];
-            }
-
-            // Find current min in top-k
-            int min_pos = 0;
-            float min_val = top_k_val[0];
-            for (int i = 1; i < k; i++) {
-                if (top_k_val[i] < min_val) {
-                    min_val = top_k_val[i];
-                    min_pos = i;
-                }
-            }
-
-            // Scan rest of vocab, replacing min when larger found
-            for (int i = k; i < config.vocab_size; i++) {
-                if (state.logits[i] > min_val) {
-                    top_k_val[min_pos] = state.logits[i];
-                    top_k_idx[min_pos] = i;
-                    // Re-find min
-                    min_val = top_k_val[0];
-                    min_pos = 0;
-                    for (int j = 1; j < k; j++) {
-                        if (top_k_val[j] < min_val) {
-                            min_val = top_k_val[j];
-                            min_pos = j;
-                        }
-                    }
-                }
-            }
-
-            // Most probable first (insertion sort: k is small, ~40)
-            for (int i = 1; i < k; i++) {
-                float key_val = top_k_val[i];
-                int key_idx = top_k_idx[i];
-                int j = i - 1;
-                while (j >= 0 && top_k_val[j] < key_val) {
-                    top_k_val[j + 1] = top_k_val[j];
-                    top_k_idx[j + 1] = top_k_idx[j];
-                    j--;
-                }
-                top_k_val[j + 1] = key_val;
-                top_k_idx[j + 1] = key_idx;
-            }
-
-            // Top-P: keep the first tokens that together reach it, before the temperature
+            // A top-k of 0 or less is no limit: the best 256 are nearly always enough for
+            // top-p and min-p, and the whole vocabulary is only sorted when they are not
+            int k = top_k > 0 || top_k_size < 256 ? top_k_size : 256;
+            select_top(state.logits, config.vocab_size, k, top_k_val, top_k_idx);
             float max_v = top_k_val[0];
             float sum = 0.0f;
-            int n = k;
             if (top_p < 1.0f) {
-                for (int i = 0; i < k; i++) sum += expf(top_k_val[i] - max_v);
-                float rest = top_p * sum;
-                n = 0;
-                while (n < k && (n == 0 || rest > 0.0f)) rest -= expf(top_k_val[n++] - max_v);
+                const float* values = top_k > 0 ? top_k_val : state.logits;
+                for (int i = 0; i < top_k_size; i++) sum += expf(values[i] - max_v);
+            }
+            int n = cut_top_p_min_p(top_k_val, k, sum);
+            if (n == k && k < top_k_size) {
+                select_top(state.logits, config.vocab_size, top_k_size, top_k_val, top_k_idx);
+                n = cut_top_p_min_p(top_k_val, top_k_size, sum);
             }
 
             // Temperature, over the tokens that are left
@@ -4182,9 +4199,10 @@ int main(int argc, char *argv[]) {
             system_prompt = argv[++i];
         } else if (strcmp(argv[i], "-top_p") == 0 && i + 1 < argc) {
             top_p = atof(argv[++i]);
+        } else if (strcmp(argv[i], "-min_p") == 0 && i + 1 < argc) {
+            min_p = atof(argv[++i]);
         } else if (strcmp(argv[i], "-top_k") == 0 && i + 1 < argc) {
-            int k = atoi(argv[++i]);
-            if (k > 0) top_k = k;
+            top_k = atoi(argv[++i]);
         } else if (strcmp(argv[i], "-debug") == 0) {
             debug_mode = 1;
         }
@@ -4200,9 +4218,10 @@ int main(int argc, char *argv[]) {
         printf("  -chathistory   path to a .txt file with JSON chat history (alternative to -prompt)\n");
         printf("\nOptional arguments:\n");
         printf("  -system_prompt system prompt (default: \"You are a helpful assistant.\")\n");
-        printf("  -temperature   sampling temperature (default: 0.9, use 0.0 for greedy)\n");
-        printf("  -top_p         top-P nucleus sampling threshold (default: 0.9)\n");
-        printf("  -top_k         top-K sampling count (default: 40)\n");
+        printf("  -temperature   sampling temperature (default: 0.8, use 0.0 for greedy)\n");
+        printf("  -top_p         top-P nucleus sampling threshold (default: 0.95)\n");
+        printf("  -min_p         min-P sampling threshold, 0 = disabled (default: 0.05)\n");
+        printf("  -top_k         top-K sampling count, 0 = no limit (default: 40)\n");
         printf("  -max_tokens    maximum number of tokens, counting the prompt and the response (default: context size)\n");
         printf("  -context_size  context size for the AI model (default: model's max)\n");
         printf("  -debug         show detailed model loading and performance logs\n");
@@ -4410,12 +4429,9 @@ int main(int argc, char *argv[]) {
     }
 
     // Pre-allocate top-k sampling buffers (avoids repeated stack allocation per token)
-    {
-        int k = top_k;
-        if (k > config.vocab_size) k = config.vocab_size;
-        top_k_idx_buf = (int*)calloc(k, sizeof(int));
-        top_k_val_buf = (float*)calloc(k, sizeof(float));
-    }
+    top_k_size = top_k > 0 && top_k < config.vocab_size ? top_k : config.vocab_size;
+    top_k_idx_buf = (int*)calloc(top_k_size, sizeof(int));
+    top_k_val_buf = (float*)calloc(top_k_size, sizeof(float));
 
     // Set model-specific end token (looked up once at init time)
     if (config.is_gemma3) {

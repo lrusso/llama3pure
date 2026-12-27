@@ -173,6 +173,7 @@ var matmulDeqRows = null
 // Options of the load (llama3pure)
 var temperature
 var topP
+var minP
 var topK
 var systemPrompt
 var maxTokens
@@ -1685,9 +1686,9 @@ function createRunState(p, onGpu) {
     invHeadSize: 1.0 / headSize,
     // SWA pattern for per-layer RoPE frequency selection
     swaPattern: p.swaPattern,
-    // Pre-allocated buffers for top-k sampling
-    topKIndices: new Int32Array(Math.min(topK, p.vocabSize)),
-    topKValues: new Float32Array(Math.min(topK, p.vocabSize)),
+    // Buffers of the sampling: the best tokens (all of them when top-k is off)
+    topKIndices: new Int32Array(topK > 0 ? Math.min(topK, p.vocabSize) : p.vocabSize),
+    topKValues: new Float32Array(topK > 0 ? Math.min(topK, p.vocabSize) : p.vocabSize),
     // Batch buffers of the prefill (ensureBatchBuffers / freeBatchBuffers)
     batchX: null,
     batchXb: null,
@@ -2326,80 +2327,117 @@ function sampleArgmax(logits, n) {
   return maxI
 }
 
+// x as a 32-bit float: top-p and min-p round like llama.cpp (Math.fround is not ES5)
+function toFloat32(x) {
+  convFloat[0] = x
+  return convFloat[0]
+}
+
+// Put value i of a heap of n values (the lowest one first) in its place
+function siftDown(vals, ids, n, i) {
+  var val = vals[i]
+  var id = ids[i]
+  var c = 2 * i + 1
+  while (c < n) {
+    if (c + 1 < n && vals[c + 1] < vals[c]) {
+      c = c + 1
+    }
+    if (vals[c] >= val) {
+      break
+    }
+    vals[i] = vals[c]
+    ids[i] = ids[c]
+    i = c
+    c = 2 * i + 1
+  }
+  vals[i] = val
+  ids[i] = id
+}
+
+// Leave the k highest logits in vals, and their tokens in ids, the highest one first
+function selectTop(logits, vocabSize, k, vals, ids) {
+  for (var i = 0; i < k; i = i + 1) {
+    vals[i] = logits[i]
+    ids[i] = i
+  }
+  for (var i = (k >> 1) - 1; i >= 0; i = i - 1) {
+    siftDown(vals, ids, k, i)
+  }
+  var i = k
+  while (i < vocabSize) {
+    var min = vals[0]
+    while (i < vocabSize && !(logits[i] > min)) {
+      i = i + 1
+    }
+    if (i < vocabSize) {
+      vals[0] = logits[i]
+      ids[0] = i
+      siftDown(vals, ids, k, 0)
+      i = i + 1
+    }
+  }
+  // The lowest one goes to the end, and the heap gets one value shorter
+  for (var i = k - 1; i > 0; i = i - 1) {
+    var val = vals[i]
+    var id = ids[i]
+    vals[i] = vals[0]
+    ids[i] = ids[0]
+    vals[0] = val
+    ids[0] = id
+    siftDown(vals, ids, i, 0)
+  }
+}
+
+// How many of the k sorted logits are left after top-p and min-p, which go before
+// the temperature. sum: the one of the probabilities (the best one is 1)
+function cutTopPMinP(vals, k, sum) {
+  var maxV = vals[0]
+  var n = k
+  // Top-P: keep the first tokens that together reach it
+  if (topP < 1.0) {
+    var total = 0.0
+    n = 0
+    while (n < k && (n === 0 || total < topP)) {
+      var p = toFloat32(Math.exp(toFloat32(vals[n] - maxV)))
+      total = toFloat32(total + toFloat32(p / sum))
+      n = n + 1
+    }
+  }
+  // Min-P: drop the tokens whose probability is under minP times the best one
+  if (minP > 0) {
+    var minLogit = toFloat32(maxV + toFloat32(Math.log(minP)))
+    while (n > 1 && vals[n - 1] < minLogit) {
+      n = n - 1
+    }
+  }
+  return n
+}
+
 function sample(logits, temp) {
   if (temp <= 0.0) {
     return sampleArgmax(logits, config.vocabSize)
   }
 
   var vocabSize = config.vocabSize
-  var k = topK
-  if (k > vocabSize) {
-    k = vocabSize
-  }
   var topKIdx = state.topKIndices
   var topKVal = state.topKValues
-
-  // Initialize with first k logits
-  for (var i = 0; i < k; i = i + 1) {
-    topKIdx[i] = i
-    topKVal[i] = logits[i]
-  }
-
-  // Find current min in top-k
-  var minPos = 0
-  var minVal = topKVal[0]
-  for (var i = 1; i < k; i = i + 1) {
-    if (topKVal[i] < minVal) {
-      minVal = topKVal[i]
-      minPos = i
-    }
-  }
-
-  // Scan rest of vocab, replacing min when larger found
-  for (var i = k; i < vocabSize; i = i + 1) {
-    if (logits[i] > minVal) {
-      topKVal[minPos] = logits[i]
-      topKIdx[minPos] = i
-      // Rescan for new min starting from replaced value as bound
-      minVal = topKVal[0]
-      minPos = 0
-      for (var j = 1; j < k; j = j + 1) {
-        if (topKVal[j] < minVal) {
-          minVal = topKVal[j]
-          minPos = j
-        }
-      }
-    }
-  }
-
-  // Most probable first (insertion sort: k is small, ~40)
-  for (var i = 1; i < k; i = i + 1) {
-    var keyVal = topKVal[i]
-    var keyIdx = topKIdx[i]
-    var j = i - 1
-    while (j >= 0 && topKVal[j] < keyVal) {
-      topKVal[j + 1] = topKVal[j]
-      topKIdx[j + 1] = topKIdx[j]
-      j = j - 1
-    }
-    topKVal[j + 1] = keyVal
-    topKIdx[j + 1] = keyIdx
-  }
-
-  // Top-P: keep the first tokens that together reach it, before the temperature
+  // A top-k of 0 or less is no limit: the best 256 are nearly always enough for
+  // top-p and min-p, and the whole vocabulary is only sorted when they are not
+  var limit = topK > 0 && topK < vocabSize ? topK : vocabSize
+  var k = topK > 0 ? limit : Math.min(256, limit)
+  selectTop(logits, vocabSize, k, topKVal, topKIdx)
   var maxV = topKVal[0]
-  var n = k
   var sum = 0.0
   if (topP < 1.0) {
-    for (var i = 0; i < k; i = i + 1) {
-      sum = sum + Math.exp(topKVal[i] - maxV)
+    var values = topK > 0 ? topKVal : logits
+    for (var i = 0; i < limit; i = i + 1) {
+      sum = toFloat32(sum + toFloat32(Math.exp(toFloat32(values[i] - maxV))))
     }
-    var rest = topP * sum
-    n = 0
-    while (n < k && (n === 0 || rest > 0)) {
-      rest = rest - Math.exp(topKVal[n] - maxV)
-      n = n + 1
-    }
+  }
+  var n = cutTopPMinP(topKVal, k, sum)
+  if (n === k && k < limit) {
+    selectTop(logits, vocabSize, limit, topKVal, topKIdx)
+    n = cutTopPMinP(topKVal, limit, sum)
   }
 
   // Temperature, over the tokens that are left
@@ -5193,12 +5231,10 @@ function llama3pure(data) {
         maxTokens = option(data.maxTokens, -1)
         contextSize = option(data.contextSize, 0)
         systemPrompt = option(data.systemPrompt, "You are a helpful assistant.")
-        temperature = option(data.temperature, 0.9)
-        topP = option(data.topP, 0.9)
-        topK = Math.floor(data.topK)
-        if (!(topK > 0)) {
-          topK = 40
-        }
+        temperature = option(data.temperature, 0.8)
+        topP = toFloat32(option(data.topP, 0.95))
+        minP = toFloat32(option(data.minP, 0.05))
+        topK = Math.floor(option(data.topK, 40))
         if (typeof data.cbRender === "function") {
           cbRender = data.cbRender
         }
