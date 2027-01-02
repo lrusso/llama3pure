@@ -70,11 +70,14 @@ One file, no imports, written in ES5. Every character of the source, also in the
 - `{ type: "load", model: ArrayBuffer, ... }` parses the file and prepares the model. In a Worker, instead of `model`, it can have `file` (a `File`, read in pieces with `FileReaderSync`) or `isRemote: true` with `size` (the page gives the pieces, see below). Optional fields: `cbRender`, `systemPrompt`, `maxTokens`, `contextSize`, `temperature`, `topP`, `minP`, `topK`. The options that are not given get their defaults in every load.
 - `{ type: "piece", buffer: ArrayBuffer }` is the answer of the page to a `read` message; `buffer` is `null` when the download failed.
 - `{ type: "generate", chatHistory: [...] }` encodes the chat and produces a reply.
+- `{ type: "stop" }` ends the reply after the token being written. The answer is the `complete` of that reply, with the text written so far.
 
 The same function serves both environments:
 
 - In **Node.js** the file is imported (`module.exports`) and called directly. Tokens arrive through the `cbRender` callback.
 - In a **Web Worker** the file sets `self.onmessage` and answers with `postMessage`: `progress` (`loaded` and `total` bytes, when it knows them), `read` (`at` and `length` of the piece of a download that it needs), `loaded`, `error` (`read` or `model`: the load failed), `token` and `complete`.
+
+In a Worker the reply is written one token per message (`writeReply`): after each one, the engine asks itself for the next with a `step` message (`stepPort`). With a loop, as in Node.js, a `stop` would not be read until the reply ends. So the client has to wait for `complete` before it sends another `generate`.
 
 The engine has no user-facing text. Error situations are reported as data (for example `output: null` with `promptTokens` and `tokenLimit`), and the client decides what to show.
 
@@ -126,7 +129,7 @@ A single-page chat application in one file, with its styles and script inside, w
 - It creates a Web Worker from `llama3pure-js-engine.js`, so it must be served by a web server next to that file.
 - The model is chosen from disk (read in pieces with `FileReader`, in `readPiece`) or downloaded from a URL in pieces with `XMLHttpRequest` range requests (`downloadPiece`): the worker asks for every piece and the page transfers it, so the model is never whole in the memory of the page. When the server does not give the size or ignores the ranges, the file is downloaded whole and its `ArrayBuffer` is transferred to the worker.
 - It keeps the chat history, sends it whole with every `generate` message and renders the reply while the `token` messages arrive (Markdown to HTML, code blocks with a copy button). Several spaces between two words are shown as one, except in the code and in the indentation of the lines; the history keeps the reply as the model wrote it.
-- A reply can be regenerated, alternative replies can be browsed, and the last prompt can be edited.
+- A reply can be regenerated, alternative replies can be browsed, and the last prompt can be edited. While a reply is written, the send button is a square that stops it.
 - The settings (gear icon) hold the theme and the context size (2048 tokens by default), which can be changed until a model is loaded. The temperature is 0.8 and a reply has no other limit than the context.
 - The interface texts are in English and Spanish, chosen from the browser language. Messages for situations reported by the engine (such as a prompt that exceeds the context or a model that can't be loaded) are written here, not in the engine.
 

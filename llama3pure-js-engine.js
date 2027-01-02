@@ -178,9 +178,11 @@ var topK
 var systemPrompt
 var maxTokens
 var contextSize
-// Reply cut because the browser took the WebGL context away: it goes on when the
-// model is loaded again
+// Reply being written. If the browser takes the WebGL context away, it goes on when
+// the model is loaded again
 var unfinished = null
+// In a Worker, the port that asks for the next token
+var stepPort = null
 
 // ----------------------------------------------------------------------------
 // DataView helpers
@@ -5061,10 +5063,15 @@ function generate(chatHistory) {
       newlines: "",
       decoder: createStreamingUTF8Decoder(),
       isRetried: false,
+      isStopped: false,
+      // Where writeReply goes on
+      chatHistory: chatHistory,
+      pos: 0,
+      token: 0,
+      limit: 0,
     }
     unfinished = reply
   }
-  var generatedTokens = reply.tokens
 
   var effectiveMaxTokens = maxTokens
   if (effectiveMaxTokens <= 0 || effectiveMaxTokens > config.seqLen) {
@@ -5085,7 +5092,7 @@ function generate(chatHistory) {
     return null
   }
 
-  promptTokens = promptTokens.concat(generatedTokens)
+  promptTokens = promptTokens.concat(reply.tokens)
   numPromptTokens = promptTokens.length
 
   // Reuse the KV cache of the previous call: positions whose tokens match the
@@ -5128,13 +5135,37 @@ function generate(chatHistory) {
       genScratch = null
     }
   }
-  var token = promptTokens[pos]
+
+  reply.pos = pos
+  reply.token = promptTokens[pos]
+  reply.limit = effectiveMaxTokens
+  return writeReply()
+}
+
+// Write the reply until it ends. In a Worker, only its next token: the following one
+// is asked with a message, so a "stop" that arrived before it is read
+function writeReply() {
+  var reply = unfinished
+  var generatedTokens = reply.tokens
+  var token = reply.token
 
   // The limit counts the prompt and the reply
-  for (; pos < effectiveMaxTokens - 1; pos = pos + 1) {
+  for (
+    var pos = reply.pos;
+    pos < reply.limit - 1 && !reply.isStopped;
+    pos = pos + 1
+  ) {
+    if (stepPort !== null && pos > reply.pos) {
+      reply.pos = pos
+      reply.token = token
+      stepPort.postMessage({ type: "step" })
+      return null
+    }
+
+    // With WebGL, the prefill already left the logits of the last prompt token
     if (gpu === null) {
       transformer(token, pos, true)
-    } else if (pos >= numPromptTokens) {
+    } else if (pos >= state.kvCount) {
       gpuForward([token], 0, pos, 1, true)
     }
     token = sample(state.logits, temperature)
@@ -5263,6 +5294,18 @@ function llama3pure(data) {
         }
         break
 
+      case "step":
+        if (unfinished !== null) {
+          writeReply()
+        }
+        break
+
+      case "stop":
+        if (unfinished !== null) {
+          unfinished.isStopped = true
+        }
+        break
+
       default:
         break
     }
@@ -5270,7 +5313,7 @@ function llama3pure(data) {
     // eslint-disable-next-line no-console
     console.log(err)
 
-    if (data.type === "generate") {
+    if (data.type === "generate" || data.type === "step") {
       // The WebGL context was lost: once per reply, the model is loaded again and the
       // reply goes on
       if (
@@ -5281,7 +5324,7 @@ function llama3pure(data) {
       ) {
         unfinished.isRetried = true
         genScratch = null
-        loadSource(data.chatHistory)
+        loadSource(unfinished.chatHistory)
       } else {
         failReply()
       }
@@ -5294,6 +5337,9 @@ if (typeof self !== "undefined" && typeof self.postMessage === "function") {
   self.onmessage = function (e) {
     llama3pure(e.data)
   }
+  var steps = new MessageChannel()
+  steps.port1.onmessage = self.onmessage
+  stepPort = steps.port2
 }
 
 if (typeof module !== "undefined") {
