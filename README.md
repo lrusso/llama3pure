@@ -142,6 +142,28 @@ llama3pure({
 
 When the prompt doesn't fit in the context (or in `maxTokens`), nothing is generated and `cbRender` isn't called.
 
+- Step 3: Stop a response
+
+Call `llama3pure` with `type: "stop"` inside `cbRender`. The response ends with the token just received, and the next `generate` works as usual.
+
+```javascript
+let tokens = 0
+
+llama3pure({
+  type: "load",
+  model: readFileAsArrayBuffer("/path/to/your-model.gguf"),
+  cbRender: (token) => {
+    process.stdout.write(token)
+    tokens = tokens + 1
+    if (tokens === 50) {
+      llama3pure({ type: "stop" })
+    }
+  },
+})
+```
+
+It only works inside `cbRender`: `generate` is synchronous, so timers and other events don't run until the response ends. To stop it from outside, run the engine in a `worker_threads` Worker and check a `SharedArrayBuffer` inside `cbRender`.
+
 Full example in [llama3pure-nodejs-demo.js](https://github.com/lrusso/llama3pure/blob/main/llama3pure-nodejs-demo.js).
 
 ## Running in Web Environments
