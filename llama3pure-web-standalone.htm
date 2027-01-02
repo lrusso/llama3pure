@@ -1103,7 +1103,7 @@
 
           // a new prompt discards the unsent changes of the one being edited
           if (document.querySelector(".prompt_background.editing")) {
-            endPromptEdit()
+            endPromptEdit(true)
           }
 
           // only the last prompt can be edited, the previous ones only keep their
@@ -1371,7 +1371,9 @@
         buttonCancel.title = t("cancel")
         buttonCancel.appendChild(ICON_CANCEL())
         buttonCancel.children[0].classList.add("active")
-        buttonCancel.addEventListener("click", endPromptEdit)
+        buttonCancel.addEventListener("click", function () {
+          endPromptEdit(true)
+        })
 
         buttonUpdate.type = "button"
         buttonUpdate.title = t("update")
@@ -1409,7 +1411,7 @@
         var promptContent = event.currentTarget
 
         if (event.key === "Escape") {
-          endPromptEdit()
+          endPromptEdit(true)
         }
 
         // enter updates the prompt and shift + enter adds a new line
@@ -1444,7 +1446,7 @@
         ask(newPrompt, true)
       }
 
-      function endPromptEdit() {
+      function endPromptEdit(mustNotFocusTextBox) {
         var prompts = document.querySelectorAll(".prompt_content")
         var promptContent = prompts[prompts.length - 1]
         var buttonEdit = document.querySelector(".edit_button")
@@ -1457,7 +1459,9 @@
         promptContent.removeAttribute("aria-label")
         promptContent.innerText = promptBeforeEdit
         promptContent.parentNode.classList.remove("editing")
-        focusElement(document.querySelector(".input_textbox"))
+        if (!mustNotFocusTextBox) {
+          focusElement(document.querySelector(".input_textbox"))
+        }
 
         // the cancel and update buttons are replaced by the pencil and copy buttons
         while (editContainer.children.length > 2) {
@@ -1901,22 +1905,18 @@
         var prompt = inputTextbox.value.trim()
 
         // the prompt is sent with enter or with the send button, but not while a
-        // reply is being generated
-        if (rendering) {
+        // reply is being generated or when there is no text to send
+        if (rendering || !prompt) {
           return
         }
 
-        if (prompt) {
-          replies.splice(0, replies.length)
-          renderedReplies.splice(0, renderedReplies.length)
-          ask(prompt)
-        }
+        replies.splice(0, replies.length)
+        renderedReplies.splice(0, renderedReplies.length)
+        ask(prompt)
 
         inputTextbox.value = ""
-        if (isMobileDevice()) {
-          inputTextbox.blur()
-        }
         resizeInputText()
+
         if (inputSend.classList.contains("active")) {
           inputSend.classList.remove("active")
           inputSend.disabled = true
@@ -2137,7 +2137,7 @@
           })
           inputTextbox.addEventListener("input", function () {
             // the send button is only enabled while the textbox has text
-            if (inputTextbox.value.length > 0) {
+            if (inputTextbox.value.trim().length > 0) {
               inputSend.classList.add("active")
               inputSend.disabled = false
             } else {
