@@ -2040,6 +2040,14 @@
         xhr.send()
       }
 
+      window.addEventListener("blur", function () {
+        // when safari on ios returns from the background, it focuses the element again
+        // and moves the whole page up, so nothing stays focused in the background
+        if (isPageShrunkByKeyboard()) {
+          document.activeElement.blur()
+        }
+      })
+
       document.addEventListener("click", handleCodeCopy)
 
       window.addEventListener("load", function () {
