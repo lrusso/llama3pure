@@ -243,6 +243,14 @@ worker.onmessage = function (e) {
 
 When the prompt doesn't fit in the context (or in `maxTokens`), nothing is generated: `complete` is emitted with `output` set to `null`, together with `promptTokens` (tokens of the prompt) and `tokenLimit` (the limit that was exceeded).
 
+- Step 4: Stop a response
+
+```javascript
+worker.postMessage({ type: "stop" })
+```
+
+The Worker ends the response after the token that it is generating and emits `complete` with the text generated so far. Wait for `complete` before sending another `generate`.
+
 If the Worker is created from a `data:` URL, Safari doesn't let it read files. In that case, or to load a model while it is being downloaded, send `isRemote: true` and `size` (the bytes of the file) instead of `file`. The Worker asks for every piece with `{ type: "read", at, length }`, and the page answers with `{ type: "piece", buffer }`, where `buffer` is the ArrayBuffer of those bytes, or `null` if they couldn't be read. It can ask for them again after the load: if the browser takes the GPU away during a reply, the Worker loads the model again and goes on with the reply. With `file` it does it on its own, and with `model` it can't, because the ArrayBuffer is released after the load when the model runs in the GPU.
 
 Try the Web engine [here](https://lrusso.github.io/llama3pure/llama3pure-web-demo.htm).
@@ -270,6 +278,7 @@ The Web column was tested in Chrome with WebGL 2. The larger models need about a
 | Next reply        |  Command + 1   |     Ctrl + 1     |    Ctrl + 1     |
 | Regenerate        |  Command + 2   |     Ctrl + 2     |    Ctrl + 2     |
 | Copy to clipboard |  Command + 3   |     Ctrl + 3     |    Ctrl + 3     |
+| Stop reply        |  Command + 4   |     Ctrl + 4     |    Ctrl + 4     |
 | Send              |     Enter      |      Enter       |      Enter      |
 | New line          | Shift + Enter  |  Shift + Enter   |  Shift + Enter  |
 | Cancel editing    |     Escape     |      Escape      |     Escape      |
