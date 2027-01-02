@@ -84,7 +84,7 @@ function decodeUTF8(bytes) {
     size = utf8Size(bytes, i)
     var cp = bytes[i]
     if (size < 0) {
-      str = str + "\ufffd"
+      str = str + "\uFFFD"
       i = i - size
     } else if (size > 0) {
       if (size > 1) {
