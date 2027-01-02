@@ -1849,14 +1849,16 @@
         // with the keyboard open, safari on ios lets a finger drag the whole page even
         // when there is nothing to scroll, so only what can be scrolled moves
         var isKeyboardOpen = document.activeElement !== document.body
-        var canScroll = [".content", "table", ".input_textbox"].some(function (selector) {
-          var element = event.target.closest(selector)
-          return (
-            element &&
-            (element.scrollHeight > element.clientHeight ||
-              element.scrollWidth > element.clientWidth)
-          )
-        })
+        var canScroll = [".content", "table", ".input_textbox"].some(
+          function (selector) {
+            var element = event.target.closest(selector)
+            return (
+              element &&
+              (element.scrollHeight > element.clientHeight ||
+                element.scrollWidth > element.clientWidth)
+            )
+          }
+        )
 
         if (isKeyboardOpen && !canScroll && event.touches.length === 1) {
           event.preventDefault()

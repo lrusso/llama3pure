@@ -1687,8 +1687,12 @@ function createRunState(p, onGpu) {
     // SWA pattern for per-layer RoPE frequency selection
     swaPattern: p.swaPattern,
     // Buffers of the sampling: the best tokens (all of them when top-k is off)
-    topKIndices: new Int32Array(topK > 0 ? Math.min(topK, p.vocabSize) : p.vocabSize),
-    topKValues: new Float32Array(topK > 0 ? Math.min(topK, p.vocabSize) : p.vocabSize),
+    topKIndices: new Int32Array(
+      topK > 0 ? Math.min(topK, p.vocabSize) : p.vocabSize
+    ),
+    topKValues: new Float32Array(
+      topK > 0 ? Math.min(topK, p.vocabSize) : p.vocabSize
+    ),
     // Batch buffers of the prefill (ensureBatchBuffers / freeBatchBuffers)
     batchX: null,
     batchXb: null,
