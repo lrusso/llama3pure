@@ -367,9 +367,19 @@
         return GET_APP_STRING[stringName] || ""
       }
 
-      var customResponseRegexRules = []
-      var customPromptRegexRules = []
-      var customPrefix = ""
+      // client settings
+      var customRetryStrings = [] // a reply starting with any of them is asked again
+      var customResponseRegexRules = [] // replacements applied to the reply shown
+      var customPromptRegexRules = [] // replacements applied to the prompt sent
+      var customPrefix = "" // text added before the prompt sent
+      var MAX_TOKENS = -1
+      var CONTEXT_SIZE = 2048
+      var TEMPERATURE = 0.8
+      var TOP_P = 0.95
+      var MIN_P = 0.05
+      var TOP_K = 40
+
+      // do not modify anything below
       var rendering = false
       var chatHistory = []
       var replies = []
@@ -377,13 +387,6 @@
       var selectedReply = 0
       var toastTimeout = null
       var promptBeforeEdit = ""
-
-      var MAX_TOKENS = -1
-      var CONTEXT_SIZE = 2048
-      var TEMPERATURE = 0.8
-      var TOP_P = 0.95
-      var MIN_P = 0.05
-      var TOP_K = 40
 
       var worker = null
       var loadingMessage = null
@@ -610,6 +613,10 @@
                 reply = t("error_context")
                   .replace("{prompt}", data.promptTokens)
                   .replace("{limit}", data.tokenLimit)
+              } else if (isRetryReply(reply)) {
+                // the engine can't be stopped while it writes, so the reply is
+                // discarded here and, since it ends empty, asked again
+                reply = ""
               }
 
               // the last tokens are shown right away
@@ -1027,12 +1034,29 @@
         )
       }
 
+      function isRetryReply(text) {
+        var start = text.replace(/^\s+/, "")
+        return customRetryStrings.some(function (item) {
+          return item.length > 0 && start.slice(0, item.length) === item
+        })
+      }
+
+      function canBeRetryReply(text) {
+        var start = text.replace(/^\s+/, "")
+        return customRetryStrings.some(function (item) {
+          return item.slice(0, start.length) === start
+        })
+      }
+
       function renderReplyFrame(time) {
         // while the reply is received, what arrived so far is shown up to 12 times per
-        // second (instead of once per chunk, which can be many more times)
+        // second (instead of once per chunk, which can be many more times), but not
+        // while it can still start with a retry string, nor when it does
         if (
           time - replyFrameTime >= 1000 / 12 &&
-          renderedReplyLength !== reply.length
+          renderedReplyLength !== reply.length &&
+          !canBeRetryReply(reply) &&
+          !isRetryReply(reply)
         ) {
           replyFrameTime = time
           renderedReplyLength = reply.length
@@ -1049,7 +1073,8 @@
         customPrefix = customPrefix.trim()
         customPrefix = customPrefix ? customPrefix + " " : ""
 
-        if (isMobileDevice()) {
+        // when the reply is asked again, the next prompt may be already being typed
+        if (isMobileDevice() && !rendering) {
           inputTextbox.blur()
         }
 
@@ -1132,7 +1157,7 @@
               document.getElementsByClassName("reply").length - 1
             ]
           var hasOnlyPointer =
-            lastReply.children.length === 1 &&
+            lastReply.childNodes.length === 1 &&
             lastReply.firstElementChild &&
             lastReply.firstElementChild.classList.contains("pointer")
           if (!hasOnlyPointer) {
@@ -1152,7 +1177,9 @@
 
         document.title = t("title") + " - " + t("thinking")
         // a screen reader says that the reply is on its way
-        document.querySelector(".announcer").innerText = t("thinking")
+        if (document.querySelector(".announcer").innerText !== t("thinking")) {
+          document.querySelector(".announcer").innerText = t("thinking")
+        }
 
         reply = ""
         stableReplyLength = 0
